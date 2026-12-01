@@ -1,0 +1,74 @@
+name: Overseas valuation
+
+on:
+  schedule:
+    # 07:47 UTC is 16:47 Asia/Seoul, Monday through Friday.
+    - cron: '47 7 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      report_date:
+        description: '보고서 기준일 YYYY-MM-DD (비우면 오늘 KST)'
+        type: string
+      dry_run:
+        description: '파일 생성·검증만 실행'
+        type: boolean
+        default: true
+      test_send:
+        description: '실제 전송에 [테스트] 표시'
+        type: boolean
+        default: true
+      resend:
+        description: '이미 전송 또는 불명확 상태를 명시적으로 재전송'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: overseas-valuation-delivery
+  cancel-in-progress: false
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: write
+    env:
+      TZ: Asia/Seoul
+      OUTPUT_DIR: overseas-output
+      REPORT_DATE: ${{ inputs.report_date }}
+      DRY_RUN: ${{ inputs.dry_run }}
+      TEST_SEND: ${{ inputs.test_send }}
+      RESEND: ${{ inputs.resend }}
+      FMP_API_KEY: ${{ secrets.FMP_API_KEY }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ vars.TELEGRAM_CHAT_ID }}
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            valuation/requirements.txt
+            overseas_valuation/requirements.txt
+      - name: Install dependencies
+        run: python -m pip install -r overseas_valuation/requirements.txt
+      - name: Validate overseas reporting
+        if: github.event_name == 'workflow_dispatch'
+        run: python -m unittest discover -s overseas_valuation/tests -v
+      - name: Generate and validate the workbook
+        run: python -m overseas_valuation.run
+      - name: Preserve report and sanitized log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: overseas-valuation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: overseas-output/
+          if-no-files-found: ignore
+          retention-days: ${{ vars.VALUATION_ARTIFACT_DAYS || 30 }}
