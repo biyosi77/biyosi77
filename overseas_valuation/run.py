@@ -69,13 +69,6 @@ def run():
             return
         stocks, mapping = manifest()
         key = f"overseas_{day:%Y%m%d}" + ("_test" if test_send else "")
-        if not dry_run:
-            ledger = Ledger()
-            ledger.ensure_branch()
-            previous, _ = ledger.read(key)
-            if previous and not resend:
-                state["status"] = "already_" + previous["status"]
-                return
         preceding_cutoff = report_cutoff(prior_workday(day))
         markets = sorted({stock.nation for stock in stocks})
         dates = {market:sessions(market,cutoff)[0] for market in markets}
@@ -84,8 +77,18 @@ def run():
             return
         state["local_sessions"] = {key:value.isoformat() for key,value in dates.items()}
         if not dry_run:
-            telegram = Telegram()
-            telegram.check_permission()
+            if not os.getenv("TELEGRAM_OVERSEAS_CHAT_ID") and scheduled:
+                state.update(status="awaiting_private_telegram", reason="TELEGRAM_OVERSEAS_CHAT_ID 미설정")
+                return
+            target = Telegram(private=True)
+            target.check_permission()
+            telegram = target
+            ledger = Ledger()
+            ledger.ensure_branch()
+            previous, _ = ledger.read(key)
+            if previous and not resend:
+                state["status"] = "already_" + previous["status"]
+                return
         feed_url = os.getenv("OVERSEAS_CONSENSUS_URL")
         client = Fmp(key_fmp)
         if feed_url:
@@ -105,12 +108,14 @@ def run():
         with_fy27 = sum(2027 in item.forecasts and not item.forecasts[2027].actual for item in data.values())
         if confirmed==0 or with_fy27==0:
             raise DataError("유효한 종가 또는 FY27 전망이 전체 미확인")
-        file = output/f"overseas_valuation_{day:%Y%m%d}.xlsx"
+        report_dir = Path(os.getenv("REPORT_OUTPUT_DIR") or output)
+        report_dir.mkdir(parents=True, exist_ok=True)
+        file = report_dir/f"overseas_valuation_{day:%Y%m%d}.xlsx"
         build(file,stocks,mapping,data,cutoff)
         no_price = [code for code,item in data.items() if item.close is None]
         missing_volume = sum(item.volume is None for item in data.values())
         state.update(status="verified", file=file.name, rows=len(data), confirmed_closes=confirmed,
-                     missing_prices=no_price, missing_volumes=missing_volume, fy27_forecasts=with_fy27)
+                     missing_prices=len(no_price), missing_volumes=missing_volume, fy27_forecasts=with_fy27)
         if dry_run:
             return
         extra = f"\n종가 미확인: {', '.join(no_price[:12])}" if no_price else ""
@@ -124,7 +129,7 @@ def run():
         claimed = True
         message_id = telegram.send_document(file,caption)
         ledger.complete(key,claim,message_id)
-        state.update(status="sent",telegram_message_id=message_id,sent_at=datetime.now(KST).isoformat())
+        state.update(status="sent",sent_at=datetime.now(KST).isoformat())
     except DuplicateDelivery as exc:
         state["status"] = "already_" + exc.status
     except Exception as exc:

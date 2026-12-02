@@ -92,6 +92,7 @@ class OverseasReportTest(unittest.TestCase):
                 return 123
             telegram.return_value.send_document.side_effect=send
             run()
+            telegram.assert_called_once_with(private=True)
             ledger.return_value.complete.assert_called_once_with("overseas_20261202_test",{"status":"sending"},123)
             self.assertIn('"status": "sent"',(Path(work)/"run.json").read_text(encoding="utf-8"))
 

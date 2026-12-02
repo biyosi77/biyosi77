@@ -99,13 +99,19 @@ class Ledger:
 
 
 class Telegram:
-    def __init__(self, session=None):
+    def __init__(self, session=None, *, private=False):
         self.session = session or requests.Session()
         self.token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
-        self.chat = os.environ.get("TELEGRAM_CHAT_ID", "")
-        if not self.token or not self.chat:
-            raise DeliveryError("Telegram token/chat configuration missing")
-        if self.chat != "@biyosi77":
+        if not self.token:
+            raise DeliveryError("Telegram token configuration missing")
+        self.private = private
+        if private:
+            self.chat = os.environ.get("TELEGRAM_OVERSEAS_CHAT_ID", "")
+            if not (self.chat.isascii() and self.chat.isdecimal() and self.chat[0] != "0"):
+                raise DeliveryError("해외주식 텔레그램 개인 대화 ID 미설정 또는 형식 오류")
+        else:
+            self.chat = os.environ.get("TELEGRAM_CHAT_ID", "")
+        if not private and self.chat != "@biyosi77":
             raise DeliveryError("TELEGRAM_CHAT_ID must be @biyosi77")
         self.base = "https://api.telegram.org/bot" + self.token + "/"
 
@@ -120,11 +126,19 @@ class Telegram:
         return payload["result"]
 
     def check_permission(self):
+        if self.private:
+            chat = self._call("getChat", {"chat_id": self.chat})
+            if not self.matches_private_chat(chat):
+                raise DeliveryError("해외주식 전송 대상이 설정된 1:1 대화와 일치하지 않습니다")
+            return
         bot = self._call("getMe")
         member = self._call("getChatMember", {"chat_id": self.chat, "user_id": bot["id"]})
         if member.get("status") not in ("administrator", "creator") or (
             member.get("status") == "administrator" and member.get("can_post_messages") is not True):
             raise DeliveryError("봇에게 채널 관리자 메시지 게시 권한이 없습니다")
+
+    def matches_private_chat(self, chat):
+        return isinstance(chat, dict) and chat.get("type") == "private" and str(chat.get("id")) == self.chat
 
     def send_document(self, file: Path, caption: str):
         # Only explicit 429 rate limits are retried. A lost POST response can
@@ -141,7 +155,10 @@ class Telegram:
             except (requests.RequestException, ValueError):
                 raise DeliveryError("Telegram document response unavailable; delivery state is uncertain") from None
             if payload.get("ok"):
-                return payload["result"]["message_id"]
+                result = payload["result"]
+                if self.private and not self.matches_private_chat(result.get("chat")):
+                    raise DeliveryError("Telegram 문서 응답에서 개인 대화 확인 실패")
+                return result["message_id"]
             if response.status_code == 429 and attempt < 2:
                 time.sleep(min(int(payload.get("parameters", {}).get("retry_after", 3)), 30))
                 continue

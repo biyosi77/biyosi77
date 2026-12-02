@@ -1,0 +1,48 @@
+import os
+import unittest
+from unittest.mock import patch
+
+from overseas_valuation.telegram_setup import requested_chat
+from valuation.delivery import DeliveryError, Telegram
+
+
+class PrivateDeliveryTest(unittest.TestCase):
+    def test_private_destination_never_uses_the_public_channel(self):
+        env = {"TELEGRAM_BOT_TOKEN": "fixture", "TELEGRAM_CHAT_ID": "@biyosi77"}
+        for bad in ("", "@biyosi77", "-10012345", " 1000 ", "１２３"):
+            with self.subTest(value=bad), patch.dict(os.environ, {
+                    **env, "TELEGRAM_OVERSEAS_CHAT_ID": bad}, clear=True):
+                self.assertEqual(Telegram().chat, "@biyosi77")
+                with self.assertRaises(DeliveryError):
+                    Telegram(private=True)
+
+    def test_private_chat_type_and_id_must_match(self):
+        with patch.dict(os.environ, {
+                "TELEGRAM_BOT_TOKEN": "fixture", "TELEGRAM_OVERSEAS_CHAT_ID": "9201"}, clear=True):
+            sender = Telegram(private=True)
+        with patch.object(sender, "_call", return_value={"type":"private","id":9201}) as api:
+            sender.check_permission()
+            api.assert_called_once_with("getChat", {"chat_id":"9201"})
+        for answer in ({"type":"channel","id":9201}, {"type":"private","id":9202}):
+            with self.subTest(chat=answer), patch.object(sender, "_call", return_value=answer):
+                with self.assertRaises(DeliveryError):
+                    sender.check_permission()
+
+    def test_setup_code_selects_only_one_exact_recent_private_sender(self):
+        code = "fixture-code-abcdefgh"
+        now = 1800000000
+
+        def event(id, *, kind="private", text=f"/start {code}", date=now, sender=None):
+            return {"message":{"from":{"id":sender or id},"chat":{"type":kind,"id":id},"text":text,"date":date}}
+
+        valid = event(9201)
+        invalid = [event(9202, kind="group"), event(9203, text="/start other"),
+                   event(9204, date=now-86401), event(9205, sender=9206)]
+        self.assertEqual(requested_chat(invalid+[valid,valid], code, now), 9201)
+        for events in (invalid, invalid+[valid,event(9202)]):
+            with self.assertRaises(DeliveryError):
+                requested_chat(events, code, now)
+
+
+if __name__ == "__main__":
+    unittest.main()

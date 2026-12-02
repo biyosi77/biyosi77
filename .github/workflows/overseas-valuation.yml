@@ -10,11 +10,18 @@ on:
         description: 'FMP 연결과 조회 권한만 확인 (최대 3회 호출)'
         type: boolean
         default: false
+      telegram_setup:
+        description: '해외보고서용 개인 텔레그램 연결 확인'
+        type: boolean
+        default: false
+      telegram_start_code:
+        description: '개인 대화 연결용 설정 코드'
+        type: string
       report_date:
         description: '보고서 기준일 YYYY-MM-DD (비우면 오늘 KST)'
         type: string
       dry_run:
-        description: '파일 생성·검증만 실행'
+        description: '파일 임시 생성·검증만 실행'
         type: boolean
         default: true
       test_send:
@@ -87,8 +94,27 @@ jobs:
           if not granted:
               raise SystemExit("No sample endpoint returned data")
           PY
+  telegram_setup:
+    if: github.event_name == 'workflow_dispatch' && inputs.telegram_setup && !inputs.connection_check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r valuation/requirements.txt
+      - name: Check Telegram private delivery
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ vars.TELEGRAM_CHAT_ID }}
+          TELEGRAM_OVERSEAS_CHAT_ID: ${{ secrets.TELEGRAM_OVERSEAS_CHAT_ID }}
+          TELEGRAM_START_CODE: ${{ inputs.telegram_start_code }}
+        run: python -m overseas_valuation.telegram_setup
   report:
-    if: github.event_name != 'workflow_dispatch' || !inputs.connection_check
+    if: github.event_name != 'workflow_dispatch' || (!inputs.connection_check && !inputs.telegram_setup)
     runs-on: ubuntu-latest
     timeout-minutes: 40
     permissions:
@@ -104,7 +130,7 @@ jobs:
       OVERSEAS_CONSENSUS_URL: ${{ secrets.OVERSEAS_CONSENSUS_URL }}
       OVERSEAS_CONSENSUS_TOKEN: ${{ secrets.OVERSEAS_CONSENSUS_TOKEN }}
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-      TELEGRAM_CHAT_ID: ${{ vars.TELEGRAM_CHAT_ID }}
+      TELEGRAM_OVERSEAS_CHAT_ID: ${{ secrets.TELEGRAM_OVERSEAS_CHAT_ID }}
       GITHUB_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
@@ -123,12 +149,14 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         run: python -m unittest discover -s overseas_valuation/tests -v
       - name: Generate and validate the workbook
+        env:
+          REPORT_OUTPUT_DIR: ${{ runner.temp }}/overseas-valuation
         run: python -m overseas_valuation.run
-      - name: Preserve report and sanitized log
+      - name: Preserve sanitized run status only
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: overseas-valuation-${{ github.run_id }}-${{ github.run_attempt }}
-          path: overseas-output/
+          path: overseas-output/run.json
           if-no-files-found: ignore
           retention-days: ${{ vars.VALUATION_ARTIFACT_DAYS || 30 }}
