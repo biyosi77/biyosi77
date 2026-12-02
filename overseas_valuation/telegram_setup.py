@@ -4,6 +4,8 @@ import os
 import re
 import time
 
+import requests
+
 from valuation.delivery import DeliveryError, Telegram
 
 
@@ -24,6 +26,24 @@ def requested_chat(updates, code, now):
     return chats.pop()
 
 
+def setup_updates(bot):
+    # Read without an offset so this setup does not acknowledge other bots' updates.
+    try:
+        response = bot.session.get(bot.base + "getUpdates", params={"limit": 100, "timeout": 0},
+                                   timeout=(5, 15), allow_redirects=False)
+    except requests.RequestException:
+        raise DeliveryError("Telegram getUpdates 연결 실패") from None
+    if response.status_code != 200:
+        raise DeliveryError(f"Telegram getUpdates HTTP {response.status_code}")
+    try:
+        payload = response.json()
+    except ValueError:
+        raise DeliveryError("Telegram getUpdates 응답 형식 오류") from None
+    if not isinstance(payload, dict) or not payload.get("ok") or not isinstance(payload.get("result"), list):
+        raise DeliveryError("텔레그램 설정 응답 형식 오류")
+    return payload["result"]
+
+
 def setup():
     code = os.getenv("TELEGRAM_START_CODE", "")
     if code and not re.fullmatch(r"[A-Za-z0-9_-]{20,48}", code):
@@ -41,10 +61,10 @@ def setup():
             raise DeliveryError("텔레그램 봇 사용자 이름 확인 실패")
         print(f"Telegram setup bot: @{username}")
         return
-    updates = bot._call("getUpdates", {"limit": 100, "timeout": 0})
-    if not isinstance(updates, list):
-        raise DeliveryError("텔레그램 설정 응답 형식 오류")
-    chat_id = requested_chat(updates, code, int(time.time()))
+    chat_id = requested_chat(setup_updates(bot), code, int(time.time()))
+    if os.getenv("TELEGRAM_LOOKUP_ONLY") == "true":
+        print("Matching private chat verified without sending")
+        return
     bot._call("sendMessage", {"chat_id": str(chat_id),
         "text": f"해외주식 밸류에이션 보관용 개인 대화 ID: {chat_id}\n"
                 "GitHub의 TELEGRAM_OVERSEAS_CHAT_ID Secret에 이 숫자를 저장하세요."})

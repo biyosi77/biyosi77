@@ -17,6 +17,10 @@ on:
       telegram_start_code:
         description: '개인 대화 연결용 설정 코드'
         type: string
+      telegram_lookup_only:
+        description: '설정 코드로 개인 대화만 확인 (메시지 전송 생략)'
+        type: boolean
+        default: false
       report_date:
         description: '보고서 기준일 YYYY-MM-DD (비우면 오늘 KST)'
         type: string
@@ -112,6 +116,7 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ vars.TELEGRAM_CHAT_ID }}
           TELEGRAM_OVERSEAS_CHAT_ID: ${{ secrets.TELEGRAM_OVERSEAS_CHAT_ID }}
           TELEGRAM_START_CODE: ${{ inputs.telegram_start_code }}
+          TELEGRAM_LOOKUP_ONLY: ${{ inputs.telegram_lookup_only }}
         run: python -m overseas_valuation.telegram_setup
   report:
     if: github.event_name != 'workflow_dispatch' || (!inputs.connection_check && !inputs.telegram_setup)
