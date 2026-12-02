@@ -140,6 +140,19 @@ class Telegram:
     def matches_private_chat(self, chat):
         return isinstance(chat, dict) and chat.get("type") == "private" and str(chat.get("id")) == self.chat
 
+    def document_rejection(self, status, payload):
+        if self.private and status == 403:
+            description = str(payload.get("description", "")).casefold()
+            if "bot was blocked" in description:
+                return "Telegram sendDocument HTTP 403: 수신 계정에서 봇이 차단됨"
+            if "can't initiate conversation" in description or "cannot initiate conversation" in description:
+                return "Telegram sendDocument HTTP 403: 수신 계정의 봇 대화 시작이 필요함"
+            if "user is deactivated" in description:
+                return "Telegram sendDocument HTTP 403: 수신 계정이 비활성화됨"
+            if "not allowed to send" in description or "no rights to send" in description:
+                return "Telegram sendDocument HTTP 403: 해당 대화에서 봇의 전송 권한이 없음"
+        return f"Telegram sendDocument rejected: HTTP {status}"
+
     def send_document(self, file: Path, caption: str):
         # Only explicit 429 rate limits are retried. A lost POST response can
         # mean the document arrived; it remains `sending` for manual review.
@@ -162,7 +175,7 @@ class Telegram:
             if response.status_code == 429 and attempt < 2:
                 time.sleep(min(int(payload.get("parameters", {}).get("retry_after", 3)), 30))
                 continue
-            raise DeliveryError(f"Telegram sendDocument rejected: HTTP {response.status_code}")
+            raise DeliveryError(self.document_rejection(response.status_code, payload))
         raise DeliveryError("Telegram rate limit retries exhausted")
 
     def send_failure(self, day, slot, reason, uncertain=False):

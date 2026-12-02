@@ -28,6 +28,17 @@ class PrivateDeliveryTest(unittest.TestCase):
                 with self.assertRaises(DeliveryError):
                     sender.check_permission()
 
+    def test_private_document_rejection_keeps_only_known_reason(self):
+        with patch.dict(os.environ, {
+                "TELEGRAM_BOT_TOKEN": "fixture", "TELEGRAM_OVERSEAS_CHAT_ID": "9201"}, clear=True):
+            sender = Telegram(private=True)
+        self.assertIn("봇이 차단됨", sender.document_rejection(403, {
+            "description":"Forbidden: bot was blocked by the user"}))
+        self.assertIn("대화 시작", sender.document_rejection(403, {
+            "description":"Forbidden: bot can't initiate conversation with a user"}))
+        self.assertEqual(sender.document_rejection(403, {"description":"private 9201"}),
+                         "Telegram sendDocument rejected: HTTP 403")
+
     def test_setup_code_selects_only_one_exact_recent_private_sender(self):
         code = "fixture-code-abcdefgh"
         now = 1800000000
