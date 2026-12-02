@@ -7,6 +7,7 @@ from pathlib import Path
 
 from valuation.delivery import DeliveryError, DuplicateDelivery, Ledger, Telegram
 
+from .consensus import read_feed
 from .data import KST, DataError, Fmp, Stock, sessions
 from .report import build
 
@@ -85,10 +86,23 @@ def run():
         if not dry_run:
             telegram = Telegram()
             telegram.check_permission()
+        feed_url = os.getenv("OVERSEAS_CONSENSUS_URL")
         client = Fmp(key_fmp)
-        data = {stock.symbol:client.fetch(stock,cutoff) for stock in stocks}
+        if feed_url:
+            forecasts = read_feed(feed_url, os.getenv("OVERSEAS_CONSENSUS_TOKEN"), day,
+                                  {stock.symbol for stock in stocks}, now=now)
+            if not any(2027 in rows and not rows[2027].actual for rows in forecasts.values()):
+                raise DataError("해외 컨센서스 피드 FY27 전망 전체 미확인")
+            state["forecast_mode"] = "authorized_feed"
+            data = {}
+            for stock in stocks:
+                item = client.fetch(stock, cutoff, include_forecasts=False)
+                item.forecasts = forecasts.get(stock.symbol, {})
+                data[stock.symbol] = item
+        else:
+            data = {stock.symbol:client.fetch(stock,cutoff) for stock in stocks}
         confirmed = sum(item.close is not None for item in data.values())
-        with_fy27 = sum(2027 in item.forecasts for item in data.values())
+        with_fy27 = sum(2027 in item.forecasts and not item.forecasts[2027].actual for item in data.values())
         if confirmed==0 or with_fy27==0:
             raise DataError("유효한 종가 또는 FY27 전망이 전체 미확인")
         file = output/f"overseas_valuation_{day:%Y%m%d}.xlsx"

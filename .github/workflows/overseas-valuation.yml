@@ -43,6 +43,8 @@ jobs:
       TEST_SEND: ${{ inputs.test_send }}
       RESEND: ${{ inputs.resend }}
       FMP_API_KEY: ${{ secrets.FMP_API_KEY }}
+      OVERSEAS_CONSENSUS_URL: ${{ secrets.OVERSEAS_CONSENSUS_URL }}
+      OVERSEAS_CONSENSUS_TOKEN: ${{ secrets.OVERSEAS_CONSENSUS_TOKEN }}
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ vars.TELEGRAM_CHAT_ID }}
       GITHUB_TOKEN: ${{ github.token }}

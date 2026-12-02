@@ -21,3 +21,32 @@
 - [FMP 비수정 일봉](https://site.financialmodelingprep.com/developer/docs/stable/historical-price-eod-non-split-adjusted)
 - [FMP 추정치](https://site.financialmodelingprep.com/developer/docs/stable/financial-estimates) · [EBIT 산출 방식](https://site.financialmodelingprep.com/developer/docs/changelog)
 - [FMP 이용 조건](https://site.financialmodelingprep.com/terms-of-service) · [GitHub 예약 문법](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onschedule)
+
+## 대체 컨센서스 피드
+
+자동 수집과 공개 재배포가 허용된 일별 파일을 사용할 때 `OVERSEAS_CONSENSUS_URL`을 Actions Secret으로 등록합니다. 공급처가 Bearer 인증을 요구하면 `OVERSEAS_CONSENSUS_TOKEN`도 등록합니다. 공개 열람 페이지는 이 작업에서 자동 조회하지 않습니다. 피드가 설정된 경우 연간 추정치 FMP 호출을 생략합니다. 현재 종가·거래량·시총·BPS 연결은 계속 `FMP_API_KEY`를 사용합니다.
+
+피드는 UTF-8 JSON입니다. 보고일의 KST 조회일과 승인 목록의 종목코드를 검사하고, 종목·FY 중복을 거부합니다. `fiscal_period`에는 공급처에 명시된 `YYYY-MM` 또는 `YYYY-MM-DD`를 사용합니다. 금액은 보고 통화 기본 단위이고, YoY는 20%를 0.20으로 표시합니다. 전년 금액은 같은 출처의 같은 이익 항목을 사용합니다. `source`에는 키나 쿼리 문자열이 없는 HTTPS 참고 주소를 기록합니다. 아래는 형식 확인용 샘플입니다.
+
+```json
+{
+  "version": 1,
+  "checked_at": "2026-12-03T16:30:00+09:00",
+  "rows": [
+    {
+      "symbol": "NVDA",
+      "fiscal_period": "2027-01",
+      "currency": "USD",
+      "kind": "consensus",
+      "source": "https://example.com/earnings/nvda",
+      "net": 120000000,
+      "net_previous": 100000000,
+      "net_yoy": 0.20,
+      "operating": 140000000,
+      "operating_metric": "EBIT"
+    }
+  ]
+}
+```
+
+`kind`는 `consensus` 또는 `actual`이고, 영업손익이 있는 경우 `operating_metric`은 `operating_income` 또는 `EBIT`입니다. `eps`, `revenue`, `net`, `operating` 중 확인된 값을 기록합니다. `operating_previous`, `operating_yoy`는 출처에서 같은 지표가 확인될 때 기록합니다. 이 피드의 확정 실적은 전망 배수에 사용하지 않습니다. EBIT만 확인된 항목의 POR는 미산출입니다. `대체출처 대사` 시트에서 공개 YoY와 재계산 YoY의 차이를 확인할 수 있습니다.

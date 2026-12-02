@@ -50,6 +50,15 @@ class Forecast:
     revenue: float | None
     net: float | None
     ebit: float | None
+    origin: str = ""
+    checked: str = ""
+    actual: bool = False
+    operating_metric: str = ""
+    net_previous: float | None = None
+    operating_previous: float | None = None
+    net_yoy: float | None = None
+    operating_yoy: float | None = None
+    fiscal_period: str = ""
 
 
 @dataclass
@@ -142,7 +151,7 @@ class Fmp:
             return [row for row in records if isinstance(row, dict) and row.get("symbol") == symbol]
         return []
 
-    def fetch(self, stock, cutoff):
+    def fetch(self, stock, cutoff, *, include_forecasts=True):
         symbol = stock.symbol
         day, previous_day = sessions(stock.nation, cutoff)
         data = ReportData(day, previous_day, checked=datetime.now(KST).isoformat(timespec="seconds"))
@@ -168,7 +177,7 @@ class Fmp:
             if len(data.book_currency) != 3 or not data.book_currency.isascii() or not data.book_currency.isalpha():
                 data.book_currency = ""
             data.bps = number(latest.get("bookValuePerShare"))
-        if data.book_currency:
+        if include_forecasts and data.book_currency:
             estimates = self.get(ESTIMATES, symbol, period="annual", page=0, limit=10)
             for row in estimates:
                 end = parse_date(row.get("date"))
