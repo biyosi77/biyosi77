@@ -108,7 +108,7 @@ class Telegram:
         if private:
             self.chat = os.environ.get("TELEGRAM_OVERSEAS_CHAT_ID", "")
             if not (self.chat.isascii() and self.chat.isdecimal() and self.chat[0] != "0"):
-                raise DeliveryError("해외주식 텔레그램 개인 대화 ID 미설정 또는 형식 오류")
+                raise DeliveryError("텔레그램 개인 대화 ID 미설정 또는 형식 오류")
         else:
             self.chat = os.environ.get("TELEGRAM_CHAT_ID", "")
         if not private and self.chat != "@biyosi77":
@@ -129,7 +129,7 @@ class Telegram:
         if self.private:
             chat = self._call("getChat", {"chat_id": self.chat})
             if not self.matches_private_chat(chat):
-                raise DeliveryError("해외주식 전송 대상이 설정된 1:1 대화와 일치하지 않습니다")
+                raise DeliveryError("텔레그램 전송 대상이 설정된 1:1 대화와 일치하지 않습니다")
             return
         bot = self._call("getMe")
         member = self._call("getChatMember", {"chat_id": self.chat, "user_id": bot["id"]})
@@ -180,7 +180,8 @@ class Telegram:
 
     def send_failure(self, day, slot, reason, uncertain=False):
         # Reason comes from internal fixed error classes; do not include URLs or credentials.
-        tail = ("문서 전송 결과가 불확실합니다. GitHub 기록과 채널을 확인한 뒤 수동 재전송하세요."
+        destination = "1:1 대화" if self.private else "채널"
+        tail = (f"문서 전송 결과가 불확실합니다. GitHub 기록과 {destination}을 확인한 뒤 수동 재전송하세요."
                 if uncertain else "정상 보고서는 전송하지 않았습니다.")
         self._call("sendMessage", {"chat_id": self.chat,
             "text": f"밸류에이션 실패 알림: {day} {slot} — {reason}. {tail}"})

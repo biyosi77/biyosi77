@@ -5,7 +5,7 @@
 ## 연결
 
 - 저장소 **Settings → Secrets and variables → Actions → Secrets**에 **FMP_API_KEY**를 등록합니다. 현지 정규장 시세와 재무 항목은 실행에 사용하는 요금제의 제공 범위에 따릅니다. FMP 개인용 허용 범위는 본인의 비업무·비상업적 이용입니다. 키가 비어 있으면 예약은 `awaiting_data_connection`을 기록하고 종료합니다.
-- 해외주식 엑셀의 보관 위치는 기존 텔레그램 봇과의 **1:1 대화**입니다. 봇과의 대화를 시작한 뒤 숫자 대화 ID를 GitHub Secret **TELEGRAM_OVERSEAS_CHAT_ID**에 저장합니다. 해외 예약은 ID가 비어 있으면 `awaiting_private_telegram`으로 종료합니다. 실행은 Telegram에서 설정된 ID와 1:1 대화 유형이 모두 일치하는지 확인합니다. 국내주식은 기존 `TELEGRAM_CHAT_ID` Variable을 사용합니다.
+- 해외주식 엑셀의 보관 위치는 기존 텔레그램 봇과의 **1:1 대화**입니다. 봇과의 대화를 시작한 뒤 숫자 대화 ID를 GitHub Secret **TELEGRAM_OVERSEAS_CHAT_ID**에 저장합니다. 해외 예약은 ID가 비어 있으면 `awaiting_private_telegram`으로 종료합니다. 실행은 Telegram에서 설정된 ID와 1:1 대화 유형이 모두 일치하는지 확인합니다. 국내주식과 해외주식 보고서는 이 Secret에 지정된 같은 1:1 대화로 전송됩니다.
 - 봇 이름이나 개인 대화 연결 확인은 **Run workflow**에서 `telegram_setup=true`로 실행합니다. 설정 코드를 사용하려면 먼저 본인이 봇에게 `/start <설정 코드>`를 보낸 뒤 `telegram_start_code`에 같은 코드를 지정합니다. ID 안내는 일치한 1:1 대화로만 전달됩니다. 숫자를 Secret에 저장한 뒤 코드 없이 연결 확인을 실행합니다.
 - 문서 첨부를 확인하려면 `telegram_setup=true`와 `telegram_test_document=true`를 함께 선택합니다. 이 실행은 확인된 1:1 대화에 시세가 없는 `[테스트]` 엑셀 한 개를 보냅니다.
 - 엑셀은 GitHub 러너의 임시 경로에서 생성·검증하고 개인 텔레그램에 전달합니다. **공개 GitHub artifact에는 실행 상태 파일만** 저장합니다. 보존기간 기본 30일이며 `VALUATION_ARTIFACT_DAYS`로 1~90일 사이에서 조정할 수 있습니다. 수동 `dry_run=true`도 파일을 임시 생성해 검증하며, 결과 파일을 받는 실행은 `dry_run=false`를 사용합니다.
