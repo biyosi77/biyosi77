@@ -28,7 +28,7 @@ YoY 대사 시트는 본표의 셀을 연결해 표시하며, 전기·당기 이
 
 ## 당일 종가 운영
 
-밸류에이션 예약은 **평일 15:47 KST 한 건**입니다. 예약은 UTC `47 6 * * 1-5`로 명시하고 실행 코드에서는 Asia/Seoul로 거래일을 해석합니다. 대상은 **그날 KRX 정규장 15:30 종가**이며, 보고서를 같은 날 **17:00 KST 전까지** Telegram 채널 `@biyosi77`에 보내는 것이 목표입니다. GitHub Actions에는 다른 밸류에이션 예약이 없습니다. 휴장일에는 보고서를 만들거나 보내지 않습니다. 과거 거래일 재작업은 수동 실행에서 날짜를 명시합니다.
+밸류에이션은 평일 **16:00 KST**에 정규장 종가 기준 작업을 시작하도록 예약되어 있습니다. 보조 예약도 같은 날짜의 전송 기록을 확인하며, 오전에 시작한 러너는 16:00까지 대기합니다. 대상은 **그날 KRX 정규장 15:30 종가**이며, 보고서를 같은 날 **17:00 KST 전까지** `@Biyosi_bot`과의 1:1 대화로 보내는 것이 목표입니다. 휴장일에는 보고서를 만들거나 보내지 않습니다. 과거 거래일 재작업은 수동 실행에서 날짜를 명시합니다.
 
 KRX Open API의 당일 일별매매정보는 2026-10-30 23:18 KST에도 비어 있었으므로, 당일 가격은 한국투자증권(KIS)의 `J`(KRX) 시장 **정확한 15:30 분봉**으로 확인합니다. 대상 날짜의 `stck_cntg_hour=153000`과 가격을 요구하며, 상장주식 수는 KIS 현재가 응답의 `lstn_stcn`만 사용합니다. 현재가 응답의 가격은 사용하지 않습니다. 2026-10-30 삼성전자에서 KIS 일봉 가격은 220,500원으로 KRX 정규장 확정 종가 225,000원과 달랐고, KIS 15:30 분봉은 225,000원으로 일치했습니다. 따라서 KIS 일봉 `stck_clpr`, NXT, 통합 시세, 시간외, 전일 가격을 대체값으로 사용하지 않습니다. 과거 날짜 재작업에는 KRX 코스피·코스닥 일별매매정보 일괄 조회를 사용합니다.
 
@@ -44,17 +44,17 @@ KRX Open API의 당일 일별매매정보는 2026-10-30 23:18 KST에도 비어 �
 4. 당일 날짜·KRX 시장·정확한 15:30 시각·가격·상장주식 수를 검증합니다. 일부 종목만 실패하면 해당 값과 시가총액·PER·POR을 `미확인`/`미산출`로 두고 메시지에 부분 누락을 표시합니다. 전체 실패나 파일 검증 실패면 정상 보고서를 보내지 않고 실패 알림을 보냅니다. HTTP 429·인증 오류는 수집을 중단하고 반복 요청하지 않습니다.
 5. 133종목 코드로 원본 템플릿의 이익 추정치·ROE·메모·서식을 보존하고, 생성 후 코드·날짜·가격·출처·계산 결과를 다시 검증합니다. 이익 추정치가 없는 종목은 가격 확인에 성공해도 PER/POR이 미산출일 수 있습니다.
 
-**17:00 전송은 GitHub Actions가 제때 시작하고 KIS 당일 15:30 분봉이 제때 제공될 때 달성할 수 있습니다.** GitHub 예약은 지연·누락될 수 있어 정시 전송을 보장하지 않습니다. 17:00 뒤에 전송되면 메시지에 `[17시 이후 지연]`을 표시합니다. `run.json`에는 `delivery_deadline_kst`, 예약 지연 초(`schedule_delay_seconds`), 실제 전송 응답 시각(`sent_at`), 마감 준수(`delivery_deadline_met`)를 기록합니다. 실행 자체가 생성되지 않은 경우 이 로그나 실패 알림도 생성될 수 없습니다. [Actions 실행 목록](https://github.com/biyosi77/biyosi77/actions/workflows/valuation.yml)에서 실행 여부를 확인할 수 있습니다. 내부 자료 확인은 한 예약 실행 안에서만 수행하며 별도 재시도 예약은 없습니다.
+**17:00 전송은 GitHub Actions가 제때 시작하고 KIS 당일 15:30 분봉이 제때 제공될 때 달성할 수 있습니다.** GitHub 예약은 지연·누락될 수 있어 정시 전송을 보장하지 않습니다. 17:00 뒤에 전송되면 메시지에 `[17시 이후 지연]`을 표시합니다. `run.json`에는 `delivery_deadline_kst`, 예약 지연 초(`schedule_delay_seconds`), 실제 전송 응답 시각(`sent_at`), 마감 준수(`delivery_deadline_met`)를 기록합니다. 실행 자체가 생성되지 않은 경우 이 로그나 실패 알림도 생성될 수 없습니다. [Actions 실행 목록](https://github.com/biyosi77/biyosi77/actions/workflows/valuation.yml)에서 실행 여부를 확인할 수 있습니다. 복구 워크플로는 평일 16:17과 16:37 KST에 같은 전송 기록을 확인합니다.
 
 2026-11-02 20:35 KST 점검에서는 워크플로 활성·기본 브랜치 main·유효한 시간대 예약 설정을 확인했지만, 당일 schedule 실행 기록과 전송 기록은 없었습니다. 당시 GitHub Status는 Actions 정상 운영을 표시했습니다. GitHub가 공개하는 기록으로 누락 원인을 확정할 수 없어 UTC 예약으로 다시 등록했습니다. 이것은 시간대 표기 의존성을 줄이는 조치이며 누락 해소나 17시 도착 보장이 아닙니다. 사용자는 독립 클라우드 실행 대신 GitHub Actions만 유지하기로 선택했습니다. 따라서 정시 전송 보장에는 해결되지 않은 제약이 있습니다.
 
 ## 수동 실행과 중복 방지
 
-Actions → **KRX 2027 valuation** → **Run workflow**에서 `trade_date`를 `YYYY-MM-DD`로 지정할 수 있습니다. 기본값 `dry_run=true`는 파일 생성·검증만 합니다. 실제 전송은 `dry_run=false`로 바꾸세요. 테스트 전송은 `test_send=true`로 표시합니다. 이미 보냈거나 전송 결과가 불확실한 회차는 채널과 기록을 확인한 뒤 `resend=true`로 명시적으로 재전송할 수 있습니다.
+Actions → **KRX 2027 valuation** → **Run workflow**에서 `trade_date`를 `YYYY-MM-DD`로 지정할 수 있습니다. 기본값 `dry_run=true`는 파일 생성·검증만 합니다. 실제 전송은 `dry_run=false`로 바꾸세요. 테스트 전송은 `test_send=true`로 표시합니다. 이미 보냈거나 전송 결과가 불확실한 회차는 Telegram 1:1 대화와 전송 기록을 확인한 뒤 `resend=true`로 명시적으로 재전송할 수 있습니다.
 
 모든 회차는 `krx-valuation-delivery` 그룹에서 직렬 실행됩니다. `valuation-delivery-ledger` 브랜치의 `valuation-sends/YYYYMMDD_close.json`에 전송 전 `sending`, Telegram 응답 후 메시지 ID와 `sent`를 기록합니다. 문서 전송 응답이 유실되면 자동 재전송하지 않습니다.
 
-검증된 `valuation_YYYYMMDD_close.xlsx`와 비밀정보를 제외한 `run.json`은 Actions artifact에 저장됩니다. 기본 보존기간은 **30일**, 저장소 Variable `VALUATION_ARTIFACT_DAYS`로 조정 가능하며 GitHub 허용 범위는 **1~90일**입니다. 저장소 Secret `KIS_APP_KEY`, `KIS_APP_SECRET`, `KRX_API_KEY`, `TELEGRAM_BOT_TOKEN`과 Variable `TELEGRAM_CHAT_ID=@biyosi77`가 필요합니다. 봇에는 채널의 메시지 게시 관리자 권한이 필요합니다.
+검증된 `valuation_YYYYMMDD_close.xlsx`와 비밀정보를 제외한 `run.json`은 Actions artifact에 저장됩니다. 기본 보존기간은 **30일**, 저장소 Variable `VALUATION_ARTIFACT_DAYS`로 조정 가능하며 GitHub 허용 범위는 **1~90일**입니다. 저장소 Secret `KIS_APP_KEY`, `KIS_APP_SECRET`, `KRX_API_KEY`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_OVERSEAS_CHAT_ID`가 필요합니다. 마지막 Secret은 이름에 `OVERSEAS`가 들어 있지만 국내·해외 보고서에 같은 개인 대화 ID를 사용합니다. 봇과의 1:1 대화를 한 번 시작하면 국내 보고서와 실패 알림을 이 대화에서 받습니다.
 
 ## 테스트
 
