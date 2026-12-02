@@ -264,7 +264,7 @@ def main(argv=None):
         verify_close_quotes(quotes, rows, day)
         verify_close_file(out, rows, quotes, day)
         verify_send_day(day, allow_historical=allow_historical)
-        telegram = Telegram()
+        telegram = Telegram(private=True)
         telegram.check_permission()
         ledger = ledger or Ledger()
         claim = ledger.claim(key, force=args.resend)
@@ -293,7 +293,9 @@ def main(argv=None):
         write_log(folder, "run.json", log)
         if not args.dry_run and not args.fixture_template_prices:
             try:
-                Telegram().send_failure(args.trade_date, args.slot, reason, uncertain=claimed)
+                telegram = Telegram(private=True)
+                telegram.check_permission()
+                telegram.send_failure(args.trade_date, args.slot, reason, uncertain=claimed)
             except DeliveryError:
                 pass
         print(json.dumps(log, ensure_ascii=False), file=sys.stderr)
