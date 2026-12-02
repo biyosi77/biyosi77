@@ -200,6 +200,30 @@ def test_manual_nonclose_rejected_before_delivery(monkeypatch, tmp_path):
     assert json.loads((tmp_path / "run.json").read_text())["error"] == "only the KRX regular-session close slot is allowed"
 
 
+def test_failed_live_run_alerts_only_the_verified_private_chat(monkeypatch, tmp_path):
+    import valuation.run as run
+
+    events = []
+
+    class FakeTelegram:
+        def __init__(self, *, private):
+            assert private is True
+
+        def check_permission(self):
+            events.append("verified")
+
+        def send_failure(self, day, slot, reason, uncertain=False):
+            events.append("alert")
+
+    monkeypatch.setattr(run, "Telegram", FakeTelegram)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+    monkeypatch.setenv("SLOT", "1130")
+    monkeypatch.setenv("DRY_RUN", "false")
+
+    assert run.main(["--output-dir", str(tmp_path)]) == 1
+    assert events == ["verified", "alert"]
+
+
 def test_empty_price_slot_cannot_fall_back_to_minute_data():
     client = MarketData.__new__(MarketData)
     with pytest.raises(DataError, match="invalid price slot"):
@@ -346,6 +370,9 @@ def test_close_delivery_uses_separate_key_and_blocks_retry(monkeypatch, tmp_path
             market_calls.append(day)
             return {code: Quote(10000, 1000000, "KRX stk_bydd_trd", "15:30 KST 정규장 종가", "test", trade_date=day.isoformat()) for code in rows}
     class FakeTelegram:
+        def __init__(self, *, private):
+            assert private is True
+
         def check_permission(self): pass
         def send_document(self, path, text):
             sends.append((path.name, text)); return 999
