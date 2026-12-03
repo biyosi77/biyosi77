@@ -5,8 +5,7 @@ import argparse
 import json
 import os
 import sys
-import time
-from datetime import date, datetime, time as clock_time, timedelta
+from datetime import date, datetime, time as clock_time
 from pathlib import Path
 
 from openpyxl import load_workbook
@@ -18,64 +17,26 @@ from .expanded import build_expanded, prior_close
 from .consensus import fetch_consensus
 
 TEMPLATE = Path(__file__).parent / "template" / "valuation_universe_149.xlsx"
-CLOSE_CRON = "0 7 * * 1-5"
-EARLY_CRON = "17 2,3 * * 1-5"
+SCHEDULES = {f"{minute} 8 * * 1-5": clock_time(17, minute) for minute in (11, 31, 51)}
+DEADLINE = clock_time(18, 15)
 
 
 def flag(value):
     return str(value).lower() in ("true", "1", "yes")
 
 
-def latest_scheduled_day(now, slot):
-    """Resolve the same trading calendar day's close after the 16:00 run."""
-    if slot != "close":
-        raise ValueError("only close has a scheduled target")
-    trigger = clock_time(16, 0)
-    candidate = now.date()
-    if now.time() < trigger:
-        candidate -= timedelta(days=1)
-    while candidate.weekday() >= 5:
-        candidate -= timedelta(days=1)
-    return candidate
-
-
-def scheduled_target(now, cron):
-    if cron == EARLY_CRON:
-        return "close", now.date()
-    if cron in (CLOSE_CRON, "17,37 7 * * 1-5"):
-        return "close", latest_scheduled_day(now, "close")
-    raise ValueError("unrecognized valuation schedule")
-
-
-
-def wait_for_close():
-    """An already running runner waits locally, without market/API polling."""
-    if os.getenv("GITHUB_EVENT_NAME") != "schedule" or os.getenv("SCHEDULE_CRON") != EARLY_CRON:
-        return
-    started = datetime.now(KST)
-    day = started.date()
-    if day.weekday() >= 5:
-        raise ValueError("early schedule arrived on a weekend")
-    target = datetime.combine(day, clock_time(16, 0), tzinfo=KST)
-    seconds = max(0, (target - started).total_seconds())
-    if seconds > 5 * 60 * 60:
-        raise ValueError("early schedule outside supported waiting window")
-    os.environ["TRADE_DATE"] = day.isoformat()
-    print(f"Runner ready for {day} close; waiting until {target.isoformat()}", flush=True)
-    while datetime.now(KST) < target:
-        remaining = (target - datetime.now(KST)).total_seconds()
-        time.sleep(max(0, min(60, remaining)))
-    if datetime.now(KST).date() != day:
-        raise ValueError("waiting runner crossed the target trading date")
+def scheduled_window(day, now, cron):
+    created = datetime.fromisoformat(os.environ.get("SCHEDULE_CREATED_AT", ""))
+    if created.tzinfo is None or cron not in SCHEDULES:
+        raise ValueError("unverified schedule origin")
+    return (created.astimezone(KST).date() == day == now.date()
+            and day.weekday() < 5 and SCHEDULES[cron] <= now.time() <= DEADLINE)
 
 
 def argument_parser():
     parser = argparse.ArgumentParser()
     now = datetime.now(KST)
-    if os.getenv("GITHUB_EVENT_NAME") == "schedule":
-        slot, default_day = scheduled_target(now, os.getenv("SCHEDULE_CRON", ""))
-    else:
-        slot, default_day = os.getenv("SLOT", ""), now.date()
+    slot, default_day = os.getenv("SLOT", ""), now.date()
     parser.add_argument("--trade-date", default=os.getenv("TRADE_DATE") or default_day.isoformat())
     parser.add_argument("--slot", choices=("close",), default=slot or "close")
     parser.add_argument("--dry-run", action="store_true", default=flag(os.getenv("DRY_RUN", "false")))
@@ -120,18 +81,17 @@ def write_log(folder, name, data):
     (folder / name).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def verify_close_quotes(quotes, codes, day):
-    if set(quotes) != set(codes):
+def verify_close_quotes(quotes, codes, day, *, automatic=False):
+    if not quotes or set(quotes) != set(codes):
         raise DataError("close verification failed: stock universe mismatch")
     for q in quotes.values():
         if (q.trade_date != day.isoformat()
                 or q.source not in ("KRX stk_bydd_trd", "KRX ksq_bydd_trd",
                                     "KIS KRX(J) 15:30 분봉; KIS 상장주식수")
-                or (q.price is not None and q.price <= 0)
-                or (q.shares is not None and q.shares <= 0)
-                or (q.price is not None and q.basis != "15:30 KST 정규장 종가")
-                or (q.price is None and q.basis)
-                or ((q.price is None or q.shares is None) and not q.reason)):
+                or (automatic and q.source != "KIS KRX(J) 15:30 분봉; KIS 상장주식수")
+                or not isinstance(q.price, int) or q.price <= 0
+                or not isinstance(q.shares, int) or q.shares <= 0
+                or q.basis != "15:30 KST 정규장 종가"):
             raise DataError("close verification failed: date, session, source or value mismatch")
 
 
@@ -159,7 +119,7 @@ def verify_send_day(day, *, allow_historical=False):
     if day > now.date():
         raise ValueError("live delivery cannot use a future KST trade date")
     if day < now.date() and not allow_historical:
-        raise ValueError("historical delivery requires an explicit manual trade date or scheduled close run")
+        raise ValueError("historical delivery requires an explicit manual trade date")
     if day == now.date():
         enforce_time(day, "close", now)
 
@@ -185,23 +145,21 @@ def main(argv=None):
             raise ValueError("resend requires an explicit manual send run")
         day = date.fromisoformat(args.trade_date)
         now = datetime.now(KST)
-        log["delivery_deadline_kst"] = datetime.combine(day, clock_time(17), tzinfo=KST).isoformat()
-        if schedule_cron:
-            expected = datetime.combine(day, clock_time(16, 0), tzinfo=KST)
-            log["schedule_delay_seconds"] = max(0, int((now - expected).total_seconds()))
-        if schedule_cron and day != scheduled_target(now, schedule_cron)[1]:
+        log["delivery_deadline_kst"] = datetime.combine(day, DEADLINE, tzinfo=KST).isoformat()
+        automatic = os.getenv("GITHUB_EVENT_NAME") == "schedule"
+        if automatic and not scheduled_window(day, now, schedule_cron):
             log["status"] = "stale_schedule_skipped"
             write_log(folder, "run.json", log)
             print(json.dumps(log, ensure_ascii=False))
             return 0
-        allow_historical = bool(schedule_cron) or (
+        allow_historical = (
             os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch"
             and bool(os.getenv("TRADE_DATE", "").strip()))
         if not args.dry_run:
             verify_send_day(day, allow_historical=allow_historical)
         if not args.fixture_template_prices:
             enforce_time(day, args.slot, now)
-        key = f"{day:%Y%m%d}_{args.slot}" + ("_expanded_test" if args.test_send and not args.dry_run else "")
+        key = f"{day:%Y%m%d}_{args.slot}"
         log["ledger_key"] = key
         if not args.dry_run and not args.resend:
             ledger = Ledger()
@@ -238,9 +196,9 @@ def main(argv=None):
                 write_log(folder, "run.json", log)
                 print("KRX market closed; skipped")
                 return 0
-            verify_close_quotes(quotes, rows, day)
+            verify_close_quotes(quotes, rows, day, automatic=automatic)
             log["price_verification"] = {"trade_date": day.isoformat(),
-                                         "basis": "15:30 KST 정규장 종가",
+                                         "market": "KRX", "basis": "15:30 KST 정규장 종가",
                                          "verified_stocks": sum(q.price is not None and q.shares is not None
                                                                 for q in quotes.values()), "passed": True}
         out = folder / f"valuation_{day:%Y%m%d}_{args.slot}.xlsx"
@@ -261,23 +219,34 @@ def main(argv=None):
         if args.dry_run:
             print(json.dumps(log, ensure_ascii=False))
             return 0
-        verify_close_quotes(quotes, rows, day)
+        verify_close_quotes(quotes, rows, day, automatic=automatic)
         verify_close_file(out, rows, quotes, day)
         verify_send_day(day, allow_historical=allow_historical)
         telegram = Telegram(private=True)
         telegram.check_permission()
         ledger = ledger or Ledger()
-        claim = ledger.claim(key, force=args.resend)
-        claimed = True
-        verify_send_day(day, allow_historical=allow_historical)
-        message_id = telegram.send_document(out, caption(
-            day, args.slot, summary, args.test_send,
-            delayed=datetime.now(KST).time() > clock_time(17, 0)))
+        def before_post():
+            nonlocal claim, claimed
+            verify_close_quotes(quotes, rows, day, automatic=automatic)
+            verify_send_day(day, allow_historical=allow_historical)
+            if automatic and not scheduled_window(day, datetime.now(KST), schedule_cron):
+                raise DeliveryError("scheduled delivery window expired")
+            if not claimed:
+                claim = ledger.claim(key, force=args.resend)
+                claimed = True
+                # The ledger network request can cross the cutoff.
+                verify_send_day(day, allow_historical=allow_historical)
+                if automatic and not scheduled_window(day, datetime.now(KST), schedule_cron):
+                    raise DeliveryError("scheduled delivery window expired")
+
+        claim = None
+        message_id = telegram.send_document(out, caption(day, args.slot, summary, args.test_send),
+                                            before_post=before_post)
         ledger.complete(key, claim, message_id)
         sent_at = datetime.now(KST)
         log.update({"status": "sent", "telegram_message_id": message_id,
                     "sent_at": sent_at.isoformat(timespec="seconds"),
-                    "delivery_deadline_met": sent_at <= datetime.combine(day, clock_time(17), tzinfo=KST)})
+                    "delivery_deadline_met": sent_at <= datetime.combine(day, DEADLINE, tzinfo=KST)})
         write_log(folder, "run.json", log)
         print(json.dumps(log, ensure_ascii=False))
         return 0
@@ -291,7 +260,7 @@ def main(argv=None):
         reason = str(exc)
         log.update({"status": "failed", "error": reason})
         write_log(folder, "run.json", log)
-        if not args.dry_run and not args.fixture_template_prices:
+        if not args.dry_run and not args.fixture_template_prices and os.getenv("GITHUB_EVENT_NAME") != "schedule":
             try:
                 telegram = Telegram(private=True)
                 telegram.check_permission()
@@ -303,5 +272,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    wait_for_close()
     raise SystemExit(main())

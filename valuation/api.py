@@ -70,6 +70,10 @@ def choose_minute(rows: list[dict], day: date, cutoff: str = "113000", *, includ
             continue
         if not (len(stamp) == 6 and stamp.isdigit() and "090000" <= stamp <= cutoff):
             continue
+        if cutoff == "153000" and stamp == cutoff:
+            for field in ("fid_cond_mrkt_div_code", "FID_COND_MRKT_DIV_CODE", "excg_id_dvsn_cd"):
+                if field in row and row[field] not in ("J", "KRX"):
+                    raise DataError("unexpected exchange on KRX closing bar")
         price = positive_int(row.get("stck_prpr"))
         if price is not None and (chosen is None or stamp > chosen[0]):
             # Per-minute executions are only a reconciliation input, not

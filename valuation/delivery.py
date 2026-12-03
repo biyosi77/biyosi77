@@ -153,12 +153,14 @@ class Telegram:
                 return "Telegram sendDocument HTTP 403: 해당 대화에서 봇의 전송 권한이 없음"
         return f"Telegram sendDocument rejected: HTTP {status}"
 
-    def send_document(self, file: Path, caption: str):
+    def send_document(self, file: Path, caption: str, *, before_post=None):
         # Only explicit 429 rate limits are retried. A lost POST response can
         # mean the document arrived; it remains `sending` for manual review.
         for attempt in range(3):
             try:
                 with Path(file).open("rb") as handle:
+                    if before_post:
+                        before_post()
                     response = self.session.post(self.base + "sendDocument",
                         data={"chat_id": self.chat, "caption": caption},
                         files={"document": (Path(file).name, handle,
