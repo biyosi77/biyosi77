@@ -9,9 +9,11 @@ from unittest.mock import Mock, patch
 from openpyxl import load_workbook
 
 from overseas_valuation.data import KST, DataError
-from overseas_valuation.kis_preview import (
-    DAILY_PATH, DAILY_TR, SAMPLE, KisPreviewSession, basic_multiples, daily_report_data, run, select_stocks,
+from overseas_valuation.kis import (
+    DAILY_PATH, DAILY_TR, SAMPLE, KisPreviewSession, apply_snapshot, daily_report_data, select_stocks,
 )
+from overseas_valuation.kis_preview import run
+from overseas_valuation.data import ReportData
 from overseas_valuation.report import MAIN, PRICES
 from overseas_valuation.run import manifest
 
@@ -60,12 +62,15 @@ class KisPreviewTests(unittest.TestCase):
         stock = next(stock for stock in self.stocks if stock.symbol == "AAPL")
         kis = Mock()
         snapshot = {"last": "95", "curr": "USD", "perx": "19", "pbrx": "4",
-                    "epsx": "5", "bpsx": "-1"}
+                    "epsx": "5", "bpsx": "-1", "shar": "30000"}
         kis.kis.return_value = {"output": snapshot}
-        self.assertEqual(basic_multiples(kis, stock, 100), (20, None))
-        self.assertEqual(basic_multiples(kis, stock, 95), (19, None))
+        item = ReportData(date(2026, 12, 3), date(2026, 12, 2), close=100)
+        self.assertEqual(apply_snapshot(kis, stock, item), (20, None))
+        self.assertEqual(item.cap, 3000000)
+        item.close = 95
+        self.assertEqual(apply_snapshot(kis, stock, item), (19, None))
         snapshot["curr"] = "JPY"
-        self.assertEqual(basic_multiples(kis, stock, 100), (None, None))
+        self.assertEqual(apply_snapshot(kis, stock, item), (None, None))
 
     def test_sample_builds_verified_price_workbook_with_fmp_secret_set(self):
         def response(path, _tr, params):
@@ -78,8 +83,8 @@ class KisPreviewTests(unittest.TestCase):
             with patch.dict(os.environ, {"OUTPUT_DIR": temporary, "REPORT_OUTPUT_DIR": temporary,
                                          "REPORT_DATE": "2026-12-04", "KIS_PREVIEW_SCOPE": "sample",
                                          "DRY_RUN": "false", "FMP_API_KEY": "unused-test-value"}):
-                with patch("overseas_valuation.kis_preview.MarketData") as kis, patch(
-                        "overseas_valuation.kis_preview.sleep"), patch(
+                with patch("overseas_valuation.kis.MarketData") as kis, patch(
+                        "overseas_valuation.kis.sleep"), patch(
                         "overseas_valuation.kis_preview.datetime") as clock:
                     clock.now.return_value = datetime(2026, 12, 4, 21, 0, tzinfo=KST)
                     kis.return_value.kis.side_effect = response
