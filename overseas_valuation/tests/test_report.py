@@ -3,12 +3,13 @@ import tempfile
 import unittest
 from datetime import date, datetime
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from openpyxl import load_workbook
 
-from overseas_valuation.data import CAP, ESTIMATES, KST, PRICE, RATIOS, Fmp, Forecast, ReportData, sessions
-from overseas_valuation.report import MAIN, UNAVAILABLE, build, eps_per
+from overseas_valuation.data import KST, Forecast, ReportData, sessions
+from overseas_valuation.kis import daily_report_data
+from overseas_valuation.report import MAIN, build
 from overseas_valuation.run import manifest, prior_workday, report_cutoff, run
 
 DAY = date(2026,12,2)
@@ -29,65 +30,42 @@ class OverseasReportTest(unittest.TestCase):
         self.assertEqual(sessions("USA",report_cutoff(date(2026,11,27)))[0],date(2026,11,25))
 
     def test_no_substitution_for_missing_close(self):
-        stocks, _ = manifest()
-        stock = stocks[0]
-        client = Fmp("fixture", interval=0)
-        def records(path, symbol, **parameters):
-            if path == PRICE:
-                return [{"symbol":symbol,"date":DAY_BEFORE.isoformat(),"close":50.0,"volume":100}]
-            return []
-        with patch("overseas_valuation.data.sessions",return_value=(DAY, DAY_BEFORE)), patch.object(client,"get",side_effect=records) as calls:
-            result = client.fetch(stock,report_cutoff(DAY))
+        stock = next(stock for stock in manifest()[0] if stock.symbol == "NVDA")
+        client = Mock()
+        client.kis.return_value = {"output2": [{"xymd": "20261201", "clos": "50", "tvol": "100"}]}
+        result = daily_report_data(client, stock, (DAY, DAY_BEFORE))
         self.assertIsNone(result.close)
         self.assertIsNone(result.volume)
-        self.assertEqual(result.previous,50.0)
-        self.assertEqual([call.args[0] for call in calls.call_args_list],[PRICE,RATIOS])
+        self.assertEqual(result.previous, 50.0)
 
-    def test_price_cap_and_forecast_selection(self):
-        stock = next(s for s in manifest()[0] if s.symbol=="NVDA")
-        client = Fmp("fixture",interval=0)
-        records = {
-            PRICE:[{"date":"2026-12-01","close":80,"volume":99},{"date":"2026-12-02","close":84,"volume":145},
-                   {"date":"2026-12-03","close":999,"volume":500}],
-            CAP:[{"date":"2026-12-01","marketCap":200e8},{"date":"2026-12-02","marketCap":250e8}],
-            RATIOS:[{"date":"2026-10-31","bookValuePerShare":7,"reportedCurrency":"USD"}],
-            ESTIMATES:[{"date":"2027-01-31","epsAvg":4,"netIncomeAvg":20e8,"ebitAvg":21e8,"numAnalystsEps":5},
-                       {"date":"2028-01-31","epsAvg":1,"numAnalystsEps":0}],
-        }
-        with patch("overseas_valuation.data.sessions",return_value=(DAY,DAY_BEFORE)), patch.object(client,"get",side_effect=lambda path,*_,**__:records[path]):
-            result = client.fetch(stock,report_cutoff(DAY))
-        self.assertEqual((result.close,result.previous,result.volume,result.cap,result.bps),(84,80,145,250e8,7))
-        self.assertEqual(eps_per(stock,result,2027),21)
-        self.assertEqual(eps_per(stock,result,2028),UNAVAILABLE)
-
-    def test_scheduled_without_data_key_preserves_status_without_delivery(self):
-        with tempfile.TemporaryDirectory() as work, patch.dict(os.environ,{
-            "OUTPUT_DIR":work,"GITHUB_EVENT_NAME":"schedule","REPORT_DATE":DAY.isoformat(),"FMP_API_KEY":""
-        },clear=True), patch("overseas_valuation.run.datetime") as clock, patch("overseas_valuation.run.Ledger") as ledger, patch("overseas_valuation.run.Telegram") as telegram:
-            clock.now.return_value=datetime(2026,12,2,17,0,tzinfo=KST)
-            clock.combine.side_effect=datetime.combine
-            ledger.return_value.read.return_value=(None,None)
+    def test_scheduled_with_unchanged_sessions_skips_data_collection(self):
+        with tempfile.TemporaryDirectory() as work, patch.dict(os.environ, {
+            "OUTPUT_DIR": work, "GITHUB_EVENT_NAME": "schedule", "REPORT_DATE": DAY.isoformat()
+        }, clear=True), patch("overseas_valuation.run.datetime") as clock, patch(
+                "overseas_valuation.run.sessions", return_value=(DAY, DAY_BEFORE)), patch(
+                "overseas_valuation.run.collect_prices") as prices, patch("overseas_valuation.run.Telegram") as telegram:
+            clock.now.return_value = datetime(2026, 12, 2, 17, tzinfo=KST)
+            clock.combine.side_effect = datetime.combine
             run()
-            self.assertIn("awaiting_data_connection",(Path(work)/"run.json").read_text(encoding="utf-8"))
+            self.assertIn("no_new_market_session", (Path(work) / "run.json").read_text(encoding="utf-8"))
+            prices.assert_not_called()
             telegram.assert_not_called()
 
     def test_delivery_success_is_recorded_after_telegram_acceptance(self):
         stock = next(stock for stock in manifest()[0] if stock.symbol=="NVDA")
-        forecast = Forecast(date(2027,1,31),"USD",4,1e9,2e8,3e8)
-        item = ReportData(DAY,DAY_BEFORE,12,10,100,1e10,4,DAY_BEFORE,"USD","fixture",{2027:forecast})
+        item = ReportData(DAY, DAY_BEFORE, close=12, previous=10, volume=100)
         with tempfile.TemporaryDirectory() as work, patch.dict(os.environ,{
-            "OUTPUT_DIR":work,"REPORT_DATE":DAY.isoformat(),"DRY_RUN":"false","FMP_API_KEY":"fixture"
+            "OUTPUT_DIR": work, "REPORT_DATE": DAY.isoformat(), "DRY_RUN": "false"
         },clear=True), patch("overseas_valuation.run.datetime") as clock, patch("overseas_valuation.run.manifest",
             return_value=([stock],[["NVIDIA","NVDA","포함","fixture","test",2,"",""]])), patch("overseas_valuation.run.sessions",
-            return_value=(DAY,DAY_BEFORE)), patch("overseas_valuation.run.Fmp") as fmp, patch("overseas_valuation.run.Ledger") as ledger, patch("overseas_valuation.run.Telegram") as telegram:
+            return_value=(DAY,DAY_BEFORE)), patch("overseas_valuation.run.collect_prices", return_value=({"NVDA": item}, {})), patch("overseas_valuation.run.Ledger") as ledger, patch("overseas_valuation.run.Telegram") as telegram:
             clock.now.return_value=datetime(2026,12,2,17,0,tzinfo=KST)
             clock.combine.side_effect=datetime.combine
-            fmp.return_value.fetch.return_value=item
             ledger.return_value.read.return_value=(None,None)
             ledger.return_value.claim.return_value={"status":"sending"}
             def send(file,caption):
                 self.assertTrue(file.is_file())
-                self.assertTrue(caption.startswith("[테스트]"))
+                self.assertTrue(caption.startswith("[테스트] [FY27 전망 미확인]"))
                 ledger.return_value.complete.assert_not_called()
                 return 123
             telegram.return_value.send_document.side_effect=send

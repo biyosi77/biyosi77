@@ -10,7 +10,7 @@ from openpyxl.worksheet.table import Table, TableStyleInfo
 
 from valuation.workbook import _set_cached_values
 
-from .data import CAP, ESTIMATES, PRICE, RATIOS, positive, source
+from .data import positive
 
 YEARS = (2026, 2027, 2028)
 MISSING, UNAVAILABLE = "미확인", "미산출"
@@ -166,8 +166,8 @@ def autosize(sheet, header_row, cache=None):
         sheet.column_dimensions[column[0].column_letter].width = min(limit, max(9, max(widths) + 4))
 
 
-def build(path, stocks, mapping, data, cutoff, *, kis_multiples=None):
-    price_preview = kis_multiples is not None
+def build(path, stocks, mapping, data, cutoff, *, kis_multiples=None, preview=False):
+    show_kis = kis_multiples is not None
     book = Workbook()
     main = book.active
     main.title = MAIN
@@ -177,14 +177,13 @@ def build(path, stocks, mapping, data, cutoff, *, kis_multiples=None):
     headings = HEADERS.copy()
     if alternative:
         headings[19], headings[22] = "FY26 순이익", "FY26 영업이익·EBIT"
-    note(main, 2, "[테스트] 미국·일본 정규장 시세" if price_preview else "해외주식 밸류에이션")
+    note(main, 2, "[테스트] 미국·일본 정규장 시세" if preview else "해외주식 밸류에이션")
     note(main, 3, f"{len(stocks)}종목 · {cutoff:%Y-%m-%d %H:%M} KST 기준 현지 정규장 종가 · R열 FY27 EPS PER 순위")
     note(main, 4, "시가총액은 현지 통화 억 단위, 순이익·영업이익은 보고 통화 백만 단위입니다.")
-    if price_preview:
-        note(main, 5, "시총·BPS·컨센서스는 미확인입니다. KIS 참고 PER·PBR은 원자료 시트에 표시합니다.")
+    if show_kis and not alternative:
+        note(main, 5, "컨센서스는 미확인입니다. KIS 참고 PER·PBR은 시세 원자료에 표시합니다.")
     else:
-        note(main, 5, "BPS는 확인된 최근 결산 잔액입니다. 확정 실적과 EBIT 기준 POR는 미산출로 표시합니다." if alternative else
-             "BPS는 확인된 최근 결산 잔액입니다. FMP 이익 전망은 조정 기준이며 EBIT에는 제공처 모델값이 포함됩니다.")
+        note(main, 5, "결산 BPS는 결산기를 확인한 경우에 표시합니다. POR는 예상 영업이익 기준입니다.")
     note(main, 6, "기업 요약의 전망 우선순위는 매출, 영업이익·EBIT, 순이익, EPS입니다.")
     for left, right, title in [(1,2,"종목"), (3,3,"기업 개요와 성장 전망"), (4,7,"종목코드와 시세 기준"),
             (8,13,"가격과 거래량"), (14,19,"EPS 컨센서스와 PER"), (20,25,"순이익과 영업이익 전망"),
@@ -200,7 +199,7 @@ def build(path, stocks, mapping, data, cutoff, *, kis_multiples=None):
     evidence_headers = ["종목코드","종목명","거래소","거래 통화","현지 거래일","전일 거래일","종가","전일 종가",
         "거래량(주)","시가총액(원자료)","결산 BPS","BPS 결산기","재무 통화","조회시각(KST)",
         "가격·거래량 출처","시총 출처","BPS 출처","사업 설명 참고 출처","자료 확인"]
-    if price_preview:
+    if show_kis:
         evidence_headers.extend(["KIS 참고 PER", "KIS 참고 PBR"])
         note(prices, 3, "KIS 가격상세의 동일 통화 배수입니다. 현재가가 다르면 정규장 종가와 조회 시점 EPS·BPS로 계산합니다.")
     forecast_headers = ["종목코드","종목명","FY","결산기","재무 통화","EPS","매출(백만)","순이익(백만)",
@@ -213,11 +212,11 @@ def build(path, stocks, mapping, data, cutoff, *, kis_multiples=None):
         note(sheet,2,title)
         header(sheet,6,headers)
         sheet.freeze_panes = "A7"
-    if price_preview:
-        note(earnings, 3, "컨센서스 조회를 생략한 테스트입니다.")
+    if show_kis and not alternative:
+        note(earnings, 3, "이 보고서에 반영된 승인 컨센서스가 없습니다.")
     else:
         note(earnings,3,"공개 실적, 컨센서스, 영업이익과 EBIT는 자료 기준에서 구분합니다." if alternative else
-             "연도별 같은 통화·회계 기간의 FMP 전망값끼리 YoY를 대사합니다. EBIT는 FMP 제공 산식 포함.")
+             "연도별 같은 통화·회계 기간의 전망값끼리 YoY를 대사합니다.")
     if audit is not None:
         note(audit,2,"연간 이익 YoY 대사")
         note(audit,3,"같은 출처의 전년 금액과 공개 YoY를 비교합니다. 0.10%p 초과 차이는 검토가 필요합니다.")
@@ -253,13 +252,11 @@ def build(path, stocks, mapping, data, cutoff, *, kis_multiples=None):
         evidence = [stock.symbol,stock.name,stock.exchange,stock.currency,item.day.isoformat(),item.previous_day.isoformat(),
             present(item.close),present(item.previous),present(item.volume),present(item.cap),present(item.bps),
             item.book_day.isoformat() if item.book_day else MISSING,item.book_currency or MISSING,item.checked,
-            item.price_source if price_preview else source(PRICE,stock.symbol),
-            MISSING if price_preview else source(CAP,stock.symbol),
-            MISSING if price_preview else source(RATIOS,stock.symbol),stock.profile,issue]
-        if price_preview:
+            item.price_source or MISSING, item.cap_source or MISSING, MISSING, stock.profile, issue]
+        if show_kis:
             evidence.extend(present(value) for value in kis_multiples.get(stock.symbol, (None, None)))
         prices.append(evidence)
-        if price_preview:
+        if show_kis:
             for col in (20, 21):
                 prices.cell(prices.max_row, col).number_format = NUMBER
         main.append([place,stock.name,summary(stock,item),stock.symbol,stock.exchange,stock.currency,item.day.isoformat(),
@@ -291,11 +288,11 @@ def build(path, stocks, mapping, data, cutoff, *, kis_multiples=None):
             kind = "공개 실적" if est and est.actual else "애널리스트 컨센서스"
             metric = "영업이익" if est and est.operating_metric == "operating_income" else "EBIT" if ebit is not None else MISSING
             basis = (f"{kind} · {metric}" if est and est.origin else
-                     "FMP 조정 추정 · EBIT 모델값 포함" if est else MISSING)
+                     "연간 전망" if est else MISSING)
             earnings.append([stock.symbol,stock.name,year,(est.fiscal_period or est.end.isoformat()) if est else MISSING,
                 est.currency if est else MISSING,present(eps),present(scaled(revenue,1e6)),present(scaled(net,1e6)),
                 present(scaled(ebit,1e6)),present(previous[0]),*[present(scaled(v,1e6)) for v in previous[1:]],
-                (est.origin or source(ESTIMATES,stock.symbol)) if est else MISSING,basis,
+                (est.origin or MISSING) if est else MISSING,basis,
                 (est.checked or item.checked) if est else MISSING])
             if audit is not None and est and est.origin:
                 gaps = [yoy_gap(net,previous[2],est.net_yoy), yoy_gap(ebit,previous[3],est.operating_yoy)]

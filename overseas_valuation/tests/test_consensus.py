@@ -43,18 +43,20 @@ class AuthorizedConsensusTest(unittest.TestCase):
         previous_day = date(2026, 12, 2)
         with tempfile.TemporaryDirectory() as work, patch.dict(os.environ,{
                 "OUTPUT_DIR":work, "REPORT_DATE":self.day.isoformat(), "DRY_RUN":"true",
-                "FMP_API_KEY":"fixture", "OVERSEAS_CONSENSUS_URL":"https://example.com/feed"}, clear=True), \
+                "OVERSEAS_CONSENSUS_URL":"https://example.com/feed"}, clear=True), \
                 patch("overseas_valuation.run.datetime") as clock, \
                 patch("overseas_valuation.run.manifest", return_value=(
                     [stock], [["NVIDIA","NVDA","포함","fixture","test",2,"",""]])), \
                 patch("overseas_valuation.run.sessions", return_value=(self.day, previous_day)), \
-                patch("overseas_valuation.run.read_feed", return_value=records), \
-                patch("overseas_valuation.run.Fmp") as fmp, patch("overseas_valuation.run.Telegram") as telegram:
+                patch("overseas_valuation.run.read_feed", return_value=records) as feed, \
+                patch("overseas_valuation.run.collect_prices", return_value=(
+                    {"NVDA": ReportData(self.day, previous_day, close=100, cap=1e10)}, {})) as prices, \
+                patch("overseas_valuation.run.Telegram") as telegram:
             clock.now.return_value = self.now
             clock.combine.side_effect = datetime.combine
-            fmp.return_value.fetch.return_value = ReportData(self.day,previous_day,close=100,cap=1e10)
             run()
-            self.assertFalse(fmp.return_value.fetch.call_args.kwargs["include_forecasts"])
+            feed.assert_called_once_with("https://example.com/feed", None, self.day, {"NVDA"}, now=self.now)
+            self.assertEqual(prices.call_args.args[0], [stock])
             telegram.assert_not_called()
             wb = load_workbook(Path(work)/"overseas_valuation_20261203.xlsx", data_only=True)
             self.assertEqual(wb[MAIN]["T9"].value,100)

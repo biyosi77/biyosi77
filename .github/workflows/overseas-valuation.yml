@@ -11,10 +11,6 @@ on:
         type: choice
         default: 'off'
         options: ['off', 'sample', 'us_japan']
-      connection_check:
-        description: 'FMP 연결과 조회 권한만 확인 (최대 3회 호출)'
-        type: boolean
-        default: false
       telegram_setup:
         description: '해외보고서용 개인 텔레그램 연결 확인'
         type: boolean
@@ -54,61 +50,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  connection_check:
-    if: github.event_name == 'workflow_dispatch' && inputs.kis_preview == 'off' && inputs.connection_check
-    runs-on: ubuntu-latest
-    timeout-minutes: 3
-    permissions: {}
-    steps:
-      - name: Check FMP without exporting data
-        env:
-          FMP_API_KEY: ${{ secrets.FMP_API_KEY }}
-        run: |
-          python3 - <<'PY'
-          from datetime import datetime, timedelta, timezone
-          from http.client import HTTPSConnection
-          from os import getenv
-          from urllib.parse import urlencode
-          import json
-
-          key = getenv("FMP_API_KEY")
-          if not key:
-              raise SystemExit("FMP_API_KEY missing")
-          today = datetime.now(timezone.utc).date()
-          eod = {"from": str(today - timedelta(days=10)), "to": str(today)}
-          price = "historical-price-eod/non-split-adjusted"
-          probes = [
-              ("US daily close", price, {"symbol": "AAPL", **eod}),
-              ("Japan daily close", price, {"symbol": "8035.T", **eod}),
-              ("US annual estimates", "analyst-estimates",
-               {"symbol": "AAPL", "period": "annual", "page": 0, "limit": 1}),
-          ]
-          granted = 0
-          for label, endpoint, query in probes:
-              connection = HTTPSConnection("financialmodelingprep.com", timeout=12)
-              try:
-                  connection.request("GET", f"/stable/{endpoint}?" + urlencode({**query, "apikey": key}))
-                  response = connection.getresponse()
-                  code = response.status
-                  if code == 200:
-                      entries = json.loads(response.read(1024 * 1024))
-                      available = isinstance(entries, list) and bool(entries)
-                      granted += available
-                      print(f"{label}: HTTP 200, " + ("rows available" if available else "no rows"))
-                  else:
-                      print(f"{label}: HTTP {code}")
-              except (OSError, ValueError, TimeoutError):
-                  print(f"{label}: connection or format error")
-                  continue
-              finally:
-                  connection.close()
-              if code in (401, 429):
-                  break
-          if not granted:
-              raise SystemExit("No sample endpoint returned data")
-          PY
   telegram_setup:
-    if: github.event_name == 'workflow_dispatch' && inputs.kis_preview == 'off' && inputs.telegram_setup && !inputs.connection_check
+    if: github.event_name == 'workflow_dispatch' && inputs.kis_preview == 'off' && inputs.telegram_setup
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -163,7 +106,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: ${{ vars.VALUATION_ARTIFACT_DAYS || 30 }}
   report:
-    if: github.event_name != 'workflow_dispatch' || (inputs.kis_preview == 'off' && !inputs.connection_check && !inputs.telegram_setup)
+    if: github.event_name != 'workflow_dispatch' || (inputs.kis_preview == 'off' && !inputs.telegram_setup)
     runs-on: ubuntu-latest
     timeout-minutes: 40
     permissions:
@@ -175,7 +118,8 @@ jobs:
       DRY_RUN: ${{ inputs.dry_run }}
       TEST_SEND: ${{ inputs.test_send }}
       RESEND: ${{ inputs.resend }}
-      FMP_API_KEY: ${{ secrets.FMP_API_KEY }}
+      KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
+      KIS_APP_SECRET: ${{ secrets.KIS_APP_SECRET }}
       OVERSEAS_CONSENSUS_URL: ${{ secrets.OVERSEAS_CONSENSUS_URL }}
       OVERSEAS_CONSENSUS_TOKEN: ${{ secrets.OVERSEAS_CONSENSUS_TOKEN }}
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
