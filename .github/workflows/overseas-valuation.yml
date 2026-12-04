@@ -6,6 +6,11 @@ on:
     - cron: '47 7 * * 1-5'
   workflow_dispatch:
     inputs:
+      kis_preview:
+        description: 'FMP 없이 KIS 미국·일본 시세만 테스트'
+        type: choice
+        default: 'off'
+        options: ['off', 'sample', 'us_japan']
       connection_check:
         description: 'FMP 연결과 조회 권한만 확인 (최대 3회 호출)'
         type: boolean
@@ -50,7 +55,7 @@ concurrency:
 
 jobs:
   connection_check:
-    if: github.event_name == 'workflow_dispatch' && inputs.connection_check
+    if: github.event_name == 'workflow_dispatch' && inputs.kis_preview == 'off' && inputs.connection_check
     runs-on: ubuntu-latest
     timeout-minutes: 3
     permissions: {}
@@ -103,7 +108,7 @@ jobs:
               raise SystemExit("No sample endpoint returned data")
           PY
   telegram_setup:
-    if: github.event_name == 'workflow_dispatch' && inputs.telegram_setup && !inputs.connection_check
+    if: github.event_name == 'workflow_dispatch' && inputs.kis_preview == 'off' && inputs.telegram_setup && !inputs.connection_check
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -123,8 +128,42 @@ jobs:
           TELEGRAM_LOOKUP_ONLY: ${{ inputs.telegram_lookup_only }}
           TELEGRAM_TEST_DOCUMENT: ${{ inputs.telegram_test_document }}
         run: python -m overseas_valuation.telegram_setup
+  kis_preview:
+    if: github.event_name == 'workflow_dispatch' && (inputs.kis_preview == 'sample' || inputs.kis_preview == 'us_japan')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            valuation/requirements.txt
+            overseas_valuation/requirements.txt
+      - run: python -m pip install -r overseas_valuation/requirements.txt
+      - name: Test preview validation with offline test data
+        run: python -m unittest discover -s overseas_valuation/tests -v
+      - name: Fetch only KIS prices and validate the preview workbook
+        env:
+          KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
+          KIS_APP_SECRET: ${{ secrets.KIS_APP_SECRET }}
+          KIS_PREVIEW_SCOPE: ${{ inputs.kis_preview }}
+          REPORT_DATE: ${{ inputs.report_date }}
+          REPORT_OUTPUT_DIR: ${{ runner.temp }}/overseas-kis-preview
+        run: python -m overseas_valuation.kis_preview
+      - name: Preserve sanitized preview status only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: overseas-kis-preview-${{ github.run_id }}-${{ github.run_attempt }}
+          path: overseas-kis-preview/run.json
+          if-no-files-found: ignore
+          retention-days: ${{ vars.VALUATION_ARTIFACT_DAYS || 30 }}
   report:
-    if: github.event_name != 'workflow_dispatch' || (!inputs.connection_check && !inputs.telegram_setup)
+    if: github.event_name != 'workflow_dispatch' || (inputs.kis_preview == 'off' && !inputs.connection_check && !inputs.telegram_setup)
     runs-on: ubuntu-latest
     timeout-minutes: 40
     permissions:

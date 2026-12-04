@@ -116,14 +116,14 @@ def reconcile_closing_volume(rows, day, close_price, auction_volume):
 
 
 class MarketData:
-    def __init__(self, session=None, sleep=time.sleep):
+    def __init__(self, session=None, sleep=time.sleep, *, require_krx_key=True):
         self.session = session or requests.Session()
         self.sleep = sleep
         self.token = None
         self.app_key = credential("KIS_APP_KEY")
         self.app_secret = credential("KIS_APP_SECRET")
         self.krx_key = credential("KRX_API_KEY")
-        if not self.krx_key:
+        if require_krx_key and not self.krx_key:
             raise DataError("KRX_API_KEY 설정 필요")
 
     def _request(self, method, url, *, headers=None, params=None, json=None):
@@ -191,7 +191,8 @@ class MarketData:
             if code == "OPSQ1002" and attempt < 2:
                 self.sleep(2 ** attempt)
                 continue
-            raise DataError(f"KIS rejected {tr_id}: {code}")
+            safe_code = code if re.fullmatch(r"[A-Za-z0-9_]{1,24}", code) else "unknown"
+            raise DataError(f"KIS rejected {tr_id}: {safe_code}")
         raise DataError("KIS session retries exhausted")
 
     def krx(self, endpoint, day):
