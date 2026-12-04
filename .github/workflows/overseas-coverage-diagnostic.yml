@@ -1,0 +1,166 @@
+name: Overseas coverage diagnostic (no delivery)
+on:
+  push:
+    branches: [diagnostics/overseas-coverage-20261204]
+    paths: ['.github/workflows/overseas-coverage-diagnostic.yml']
+permissions: {}
+jobs:
+  probe:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/diagnostics/overseas-coverage-20261204'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Test KIS, TWSE and the configured consensus feed
+        env:
+          KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
+          KIS_APP_SECRET: ${{ secrets.KIS_APP_SECRET }}
+          OVERSEAS_CONSENSUS_URL: ${{ secrets.OVERSEAS_CONSENSUS_URL }}
+          OVERSEAS_CONSENSUS_TOKEN: ${{ secrets.OVERSEAS_CONSENSUS_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import http.client as h
+          import json, os, math, time, re
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+          from urllib.parse import urlencode, urlsplit
+          
+          SAMPLES = [
+           ("USA","AAPL","NAS","AAPL","20261202","USD"),
+           ("JPN","8035.T","TSE","8035","20261203","JPY"),
+           ("CHN","300620.SZ","SZS","300620","20261203","CNY"),
+           ("HKG","0700.HK","HKS","00700","20261203","HKD"),
+           ("TWN","2330.TW","","2330","20261203","TWD"),
+           ("FRA","SU.PA","","","20261202","EUR"),
+           ("DEU","IFX.DE","","","20261202","EUR"),
+           ("NLD","ASM.AS","","","20261202","EUR"),
+           ("ITA","PRY.MI","","","20261202","EUR"),
+           ("BEL","SOLB.BR","","","20261202","EUR"),
+           ("DNK","NKT.CO","","","20261202","DKK"),
+          ]
+          
+          def request(host,path,params=None,headers=None,body=None,port=None):
+              conn=h.HTTPSConnection(host,port=port,timeout=12)
+              try:
+                  target=path+("?" + urlencode(params) if params else "")
+                  conn.request("POST" if body else "GET",target,body=body,headers=headers or {})
+                  with conn.getresponse() as res:
+                      code=res.status
+                      if code!=200:
+                          return "http_"+str(code),None
+                      raw=res.read(2097153)
+                  if len(raw)>2097152:
+                      return "size_exceeded",None
+                  return "ok",json.loads(raw)
+              except (OSError, h.HTTPException, ValueError, UnicodeError):
+                  return "transport_or_format",None
+              finally:
+                  conn.close()
+          
+          def num(x):
+              if isinstance(x,bool): return None
+              try:
+                  f=float(str(x).replace(",",""))
+                  return f if math.isfinite(f) else None
+              except (TypeError,ValueError):
+                  return None
+          
+          def has(x,positive=False):
+              n=num(x)
+              return n is not None and (n>0 if positive else n!=0)
+          
+          def kis(path,tr,p,key,secret,token):
+              if not token: return "not_authenticated",{}
+              status,data=request("openapi.koreainvestment.com","/uapi/overseas-price/v1/quotations/"+path,p,
+                                  {"authorization":"Bearer "+token,"appkey":key,"appsecret":secret,"tr_id":tr,
+                                   "custtype":"P","User-Agent":"Mozilla/5.0"},port=9443)
+              if status!="ok" or not isinstance(data,dict): return status if status!="ok" else "invalid_shape",{}
+              if str(data.get("rt_cd"))!="0":
+                  code=str(data.get("msg_cd",""))
+                  return "kis_"+(code if re.fullmatch(r"[A-Z]{2,4}[0-9]{4,6}",code) else "rejected"),{}
+              return "ok",data
+          
+          def feed():
+              raw=os.environ.get("OVERSEAS_CONSENSUS_URL","")
+              if not raw: return "not_configured",{},None
+              u=urlsplit(raw)
+              if u.scheme!="https" or not u.hostname or u.username or u.password: return "invalid_url",{},None
+              hdr={"Accept":"application/json"}
+              token=os.environ.get("OVERSEAS_CONSENSUS_TOKEN","")
+              if token: hdr["Authorization"]="Bearer "+token
+              status,data=request(u.hostname,(u.path or "/")+("?" + u.query if u.query else ""),headers=hdr,port=u.port)
+              if status!="ok": return status,{},None
+              if not isinstance(data,dict) or data.get("version")!=1 or not isinstance(data.get("rows"),list):
+                  return "invalid_schema",{},None
+              try:
+                  dt=datetime.fromisoformat(data["checked_at"])
+                  if dt.tzinfo is None or dt>datetime.now(dt.tzinfo): return "invalid_timestamp",{},None
+                  day=dt.astimezone(ZoneInfo("Asia/Seoul")).date().isoformat()
+              except (ValueError,TypeError,KeyError):
+                  return "invalid_timestamp",{},None
+              if day not in ("2026-12-03","2026-12-04"): return "not_current",{},day
+              result={}
+              for row in data["rows"]:
+                  if not isinstance(row,dict): continue
+                  s=row.get("symbol"); fis=row.get("fiscal_period","")
+                  if not isinstance(s,str) or not isinstance(fis,str) or not re.fullmatch(r"2027-(?:0[1-9]|1[0-2])(?:-[0-3][0-9])?",fis): continue
+                  result.setdefault(s,[]).append(row)
+              return "reachable",result,day
+          
+          def twse_price():
+              st,p=request("www.twse.com.tw","/rwd/en/afterTrading/STOCK_DAY",
+                           {"date":"20261203","stockNo":"2330","response":"json"})
+              if st!="ok": return st,False
+              if not isinstance(p,dict) or p.get("stat")!="OK" or not isinstance(p.get("data"),list): return "no_data",False
+              fields=p.get("fields")
+              if not isinstance(fields,list) or len(fields)<7 or str(fields[6]).lower() not in {"closing price","close","收盤價"}: return "unverified_schema",False
+              hits=[r for r in p["data"] if isinstance(r,list) and len(r)>6 and str(r[0]) in {"2026/12/03","115/12/03","2026-12-03","2026/12/3","115/12/3"}]
+              if not re.search(r"\b2330\b",str(p.get("title",""))): return "unverified_symbol",False
+              return "ok",len(hits)==1 and has(hits[0][6],True)
+          
+          def main():
+              key=os.environ.get("KIS_APP_KEY","").strip().strip("'\"")
+              secret=os.environ.get("KIS_APP_SECRET","").strip().strip("'\"")
+              token=None; auth_status="not_configured"
+              if key and secret:
+                  auth_status,p=request("openapi.koreainvestment.com","/oauth2/tokenP",
+                                      headers={"Content-Type":"application/json","User-Agent":"Mozilla/5.0"},
+                                      body=json.dumps({"grant_type":"client_credentials","appkey":key,"appsecret":secret}),port=9443)
+                  token=p.get("access_token") if isinstance(p,dict) else None
+                  if auth_status=="ok" and not token: auth_status="missing_token"
+              try:
+                  f_status,forecasts,f_day=feed()
+              except (ValueError, TypeError, KeyError):
+                  f_status,forecasts,f_day="invalid_config",{},None
+              print("DIAG "+json.dumps({"kis_auth":auth_status,"consensus_feed":f_status,"feed_date":f_day}),flush=True)
+              for market,ticker,ex,sym,day,currency in SAMPLES:
+                  r={"market":market,"ticker":ticker,"session_expected":day,"price_status":"no_daily_source","close":False,
+                     "detail_status":"no_detail_source","cap":False,"bps":False,"per":False,"pbr":False,
+                     "fy27_eps":False,"fy27_op":False,"fy27_ebit_only":False}
+                  if ex:
+                      base={"AUTH":"","EXCD":ex,"SYMB":sym}
+                      r["source"]="KIS"
+                      r["price_status"],p=kis("dailyprice","HHDFS76240000",{**base,"GUBN":"0","BYMD":day,"MODP":"0"},key,secret,token)
+                      rows=p.get("output2",[])
+                      hits=[x for x in rows if isinstance(x,dict) and str(x.get("xymd"))==day] if isinstance(rows,list) else []
+                      r["close"]=len(hits)==1 and has(hits[0].get("clos"),True)
+                      time.sleep(0.4)
+                      r["detail_status"],p=kis("price-detail","HHDFS76200200",base,key,secret,token)
+                      row=p.get("output",{})
+                      if isinstance(row,dict) and str(row.get("curr","")).upper()==currency:
+                          r.update(cap=has(row.get("tomv"),True),bps=has(row.get("bpsx")),per=has(row.get("perx")),pbr=has(row.get("pbrx")))
+                      elif r["detail_status"]=="ok":
+                          r["detail_status"]="no_matching_currency"
+                      time.sleep(0.4)
+                  elif market=="TWN":
+                      r["source"]="TWSE"
+                      r["price_status"],r["close"]=twse_price()
+                  fs=forecasts.get(ticker,[])
+                  if len(fs)==1:
+                      f=fs[0]
+                      if f.get("kind")=="consensus" and f.get("currency")==currency and isinstance(f.get("source"),str) and f["source"].startswith("https://"):
+                          r.update(fy27_eps=num(f.get("eps")) is not None,fy27_op=f.get("operating_metric")=="operating_income" and num(f.get("operating")) is not None,
+                                   fy27_ebit_only=f.get("operating_metric")=="EBIT" and num(f.get("operating")) is not None)
+                  print("DIAG "+json.dumps(r),flush=True)
+          
+          if __name__=="__main__": main()
+          PY
