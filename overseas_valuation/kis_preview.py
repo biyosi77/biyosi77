@@ -1,8 +1,10 @@
 """Manual US and Japan closing-price preview using only the KIS daily API."""
 
+import json
 import os
 from collections import Counter
 from datetime import date, datetime
+from math import isclose
 from pathlib import Path
 from time import sleep
 
@@ -16,6 +18,8 @@ from .run import log, manifest, report_cutoff
 
 DAILY_PATH = "/uapi/overseas-price/v1/quotations/dailyprice"
 DAILY_TR = "HHDFS76240000"
+DETAIL_PATH = "/uapi/overseas-price/v1/quotations/price-detail"
+DETAIL_TR = "HHDFS76200200"
 KIS_DOCS = "https://github.com/koreainvestment/open-trading-api/tree/main/examples_llm/overseas_stock/dailyprice"
 VENUES = {("USA", "NASDAQ"): "NAS", ("USA", "NYSE"): "NYS", ("JPN", "TOKYO"): "TSE"}
 SAMPLE = {"AAPL", "NVDA", "IBM", "6857.T", "6501.T", "8035.T"}
@@ -30,6 +34,7 @@ class KisPreviewSession(requests.Session):
         permitted = {
             ("POST", KIS + "/oauth2/tokenP"): "token",
             ("GET", KIS + DAILY_PATH): "daily",
+            ("GET", KIS + DETAIL_PATH): "detail",
         }
         endpoint = permitted.get((method, url))
         if endpoint is None:
@@ -48,13 +53,18 @@ def select_stocks(stocks, scope):
     return selected
 
 
-def daily_report_data(client, stock, days):
+def quote_parameters(stock):
     exchange = VENUES[stock.nation, stock.exchange]
     symbol = stock.symbol.removesuffix(".T") if exchange == "TSE" else stock.symbol
+    return {"AUTH": "", "EXCD": exchange, "SYMB": symbol}
+
+
+def daily_report_data(client, stock, days):
+    params = quote_parameters(stock)
     day, previous_day = days
     close_date, prior_date = (value.strftime("%Y%m%d") for value in days)
     payload = client.kis(DAILY_PATH, DAILY_TR, {
-        "AUTH": "", "EXCD": exchange, "SYMB": symbol, "GUBN": "0",
+        **params, "GUBN": "0",
         "BYMD": close_date, "MODP": "0",
     })
     rows = payload.get("output2")
@@ -81,8 +91,30 @@ def daily_report_data(client, stock, days):
         previous=old_close if positive(old_close) else None,
         volume=int(volume) if volume is not None and volume >= 0 and volume.is_integer() else None,
         checked=datetime.now(KST).isoformat(timespec="seconds"),
-        price_source=f"KIS 해외주식 기간별시세 {exchange}/{symbol} (MODP=0) {KIS_DOCS}",
+        price_source=f"KIS 해외주식 기간별시세 {params['EXCD']}/{params['SYMB']} (MODP=0) {KIS_DOCS}",
     )
+
+
+def basic_multiples(client, stock, close):
+    snapshot = client.kis(DETAIL_PATH, DETAIL_TR, quote_parameters(stock)).get("output")
+    if not isinstance(snapshot, dict) or snapshot.get("curr") != stock.currency:
+        return None, None
+    last = number(snapshot.get("last"))
+    same_price = last is not None and isclose(close, last, abs_tol=1e-8)
+    pe = reference_ratio(close, same_price, number(snapshot.get("perx")), number(snapshot.get("epsx")))
+    pb = reference_ratio(close, same_price, number(snapshot.get("pbrx")), number(snapshot.get("bpsx")))
+    return pe, pb
+
+
+def reference_ratio(close, same_price, ratio, per_share):
+    if per_share is not None and per_share <= 0:
+        return None
+    if same_price and positive(ratio):
+        return ratio
+    if positive(per_share):
+        result = close / per_share
+        return number(result)
+    return None
 
 
 def run():
@@ -106,8 +138,11 @@ def run():
             state["local_sessions"] = {nation: day.isoformat() for nation, (day, _) in days.items()}
             state["rows"] = len(stocks)
             client = MarketData(session=http, require_krx_key=False)
+            # The detail endpoint is a current snapshot, not a point-in-time history.
+            use_snapshot = cutoff.date() == now.date()
             confirmed = Counter()
             data = {}
+            multiples = {}
             for stock in stocks:
                 if data:
                     sleep(0.35)
@@ -115,24 +150,30 @@ def run():
                 data[stock.symbol] = item
                 if item.close is not None:
                     confirmed[stock.nation] += 1
+                    if use_snapshot:
+                        sleep(0.35)
+                        multiples[stock.symbol] = basic_multiples(client, stock, item.close)
             state.update(confirmed_closes=sum(confirmed.values()),
                          confirmed_by_market={market: confirmed[market] for market in days},
-                         missing_volumes=sum(item.volume is None for item in data.values()))
+                         missing_volumes=sum(item.volume is None for item in data.values()),
+                         basic_per=sum(pe is not None for pe, _ in multiples.values()),
+                         basic_pbr=sum(pb is not None for _, pb in multiples.values()))
             if not all(confirmed[market] for market in days):
                 raise DataError("미국 또는 일본 시장에서 검증된 종가가 없습니다")
             report_output = Path(os.getenv("REPORT_OUTPUT_DIR") or output)
             report_output.mkdir(parents=True, exist_ok=True)
             file = report_output / f"overseas_kis_test_{cutoff:%Y%m%d}.xlsx"
-            build(file, stocks, mapping, data, cutoff, price_preview=True)
+            build(file, stocks, mapping, data, cutoff, kis_multiples=multiples)
             state["status"] = "test_workbook_verified"
         except (DataError, KisError, ValueError, OSError) as exc:
             reason = str(exc) if isinstance(exc, (DataError, KisError)) else type(exc).__name__
             state.update(status="failed", reason=reason)
             raise SystemExit(reason) from None
         finally:
-            state.update(kis_token_requests=http.calls["token"], kis_daily_requests=http.calls["daily"])
+            state.update(kis_token_requests=http.calls["token"], kis_daily_requests=http.calls["daily"],
+                         kis_detail_requests=http.calls["detail"])
             log(output / "run.json", state)
-            print(state["status"])
+            print(json.dumps(state, ensure_ascii=False))
 
 
 if __name__ == "__main__":

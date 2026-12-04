@@ -58,4 +58,6 @@
 
 한국투자증권 공식 해외주식 기간별시세 API에서 종목마다 한 요청으로 완료된 두 정규장 날짜의 비수정 종가와 최신 거래량을 확인합니다. API의 일시적인 오류에는 기존 제한된 재시도 규칙을 적용합니다. 미국·일본 외 시장은 호출 대상에서 제외합니다. 기존 `KIS_APP_KEY`와 `KIS_APP_SECRET`을 사용하며 FMP나 외부 사이트를 호출하지 않습니다. [한국투자증권 해외주식 기간별시세 예제](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/overseas_stock/dailyprice/chk_dailyprice.py)
 
-거래소 달력에 따라 16:25 KST에 이미 종료된 현지 정규장만 구분하여 기록합니다. 컨센서스·시총·BPS는 `미확인`, 입력이 필요한 밸류에이션 배수는 `미산출`로 표시합니다. 테스트 엑셀을 임시로 만들어 검증하며, GitHub에는 종목 수·시장별 시세 확인 수·호출 횟수 등 실행 상태만 남습니다. 실제 텔레그램 전송은 정규 리포트 실행에서 이루어집니다.
+거래소 달력에 따라 16:25 KST에 이미 종료된 현지 정규장만 구분하여 기록합니다. 보고서 기준일에 실행하면 종가가 확인된 종목에만 KIS 현재가상세를 한 번 추가 조회해 참고 PER·PBR을 시세 원자료에 기록합니다. 현재가가 종가와 다르면 동일 통화의 양수 EPS·BPS로 다시 계산합니다. 과거일에는 현재가상세 조회를 생략합니다. 컨센서스·시총·결산 BPS는 `미확인`, 입력이 필요한 전망 배수는 `미산출`로 표시합니다. [한국투자증권 해외주식 현재가상세 예제](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/overseas_stock/price_detail/chk_price_detail.py)
+
+테스트 엑셀을 임시로 만들어 검증하며, GitHub에는 종목 수·시장별 시세 확인 수·호출 횟수 등 실행 상태만 남습니다. 실제 텔레그램 전송은 정규 리포트 실행에서 이루어집니다.

@@ -166,7 +166,8 @@ def autosize(sheet, header_row, cache=None):
         sheet.column_dimensions[column[0].column_letter].width = min(limit, max(9, max(widths) + 4))
 
 
-def build(path, stocks, mapping, data, cutoff, *, price_preview=False):
+def build(path, stocks, mapping, data, cutoff, *, kis_multiples=None):
+    price_preview = kis_multiples is not None
     book = Workbook()
     main = book.active
     main.title = MAIN
@@ -180,7 +181,7 @@ def build(path, stocks, mapping, data, cutoff, *, price_preview=False):
     note(main, 3, f"{len(stocks)}종목 · {cutoff:%Y-%m-%d %H:%M} KST 기준 현지 정규장 종가 · R열 FY27 EPS PER 순위")
     note(main, 4, "시가총액은 현지 통화 억 단위, 순이익·영업이익은 보고 통화 백만 단위입니다.")
     if price_preview:
-        note(main, 5, "한국투자증권 일봉 시세 테스트입니다. 시총·BPS·컨센서스는 미확인으로 표시합니다.")
+        note(main, 5, "시총·BPS·컨센서스는 미확인입니다. KIS 참고 PER·PBR은 원자료 시트에 표시합니다.")
     else:
         note(main, 5, "BPS는 확인된 최근 결산 잔액입니다. 확정 실적과 EBIT 기준 POR는 미산출로 표시합니다." if alternative else
              "BPS는 확인된 최근 결산 잔액입니다. FMP 이익 전망은 조정 기준이며 EBIT에는 제공처 모델값이 포함됩니다.")
@@ -199,6 +200,9 @@ def build(path, stocks, mapping, data, cutoff, *, price_preview=False):
     evidence_headers = ["종목코드","종목명","거래소","거래 통화","현지 거래일","전일 거래일","종가","전일 종가",
         "거래량(주)","시가총액(원자료)","결산 BPS","BPS 결산기","재무 통화","조회시각(KST)",
         "가격·거래량 출처","시총 출처","BPS 출처","사업 설명 참고 출처","자료 확인"]
+    if price_preview:
+        evidence_headers.extend(["KIS 참고 PER", "KIS 참고 PBR"])
+        note(prices, 3, "KIS 가격상세의 동일 통화 배수입니다. 현재가가 다르면 정규장 종가와 조회 시점 EPS·BPS로 계산합니다.")
     forecast_headers = ["종목코드","종목명","FY","결산기","재무 통화","EPS","매출(백만)","순이익(백만)",
         "영업이익·EBIT(백만)","전년 EPS","전년 매출(백만)","전년 순이익(백만)","전년 영업이익·EBIT(백만)","이익 출처",
         "추정 기준","조회시각(KST)"]
@@ -246,12 +250,18 @@ def build(path, stocks, mapping, data, cutoff, *, price_preview=False):
         if not stock.whole_company: issues.append("시총·이익 범위 검증 필요")
         if bps is None: issues.append("동일 종목 단위·통화 BPS 미확인")
         issue = " · ".join(issues)
-        prices.append([stock.symbol,stock.name,stock.exchange,stock.currency,item.day.isoformat(),item.previous_day.isoformat(),
+        evidence = [stock.symbol,stock.name,stock.exchange,stock.currency,item.day.isoformat(),item.previous_day.isoformat(),
             present(item.close),present(item.previous),present(item.volume),present(item.cap),present(item.bps),
             item.book_day.isoformat() if item.book_day else MISSING,item.book_currency or MISSING,item.checked,
             item.price_source if price_preview else source(PRICE,stock.symbol),
             MISSING if price_preview else source(CAP,stock.symbol),
-            MISSING if price_preview else source(RATIOS,stock.symbol),stock.profile,issue])
+            MISSING if price_preview else source(RATIOS,stock.symbol),stock.profile,issue]
+        if price_preview:
+            evidence.extend(present(value) for value in kis_multiples.get(stock.symbol, (None, None)))
+        prices.append(evidence)
+        if price_preview:
+            for col in (20, 21):
+                prices.cell(prices.max_row, col).number_format = NUMBER
         main.append([place,stock.name,summary(stock,item),stock.symbol,stock.exchange,stock.currency,item.day.isoformat(),
             present(item.close),present(item.previous),None,present(item.volume),present(scaled(item.cap,1e8)),
             (fy27.fiscal_period or fy27.end.isoformat()) if fy27 else MISSING])
@@ -334,10 +344,10 @@ def build(path, stocks, mapping, data, cutoff, *, price_preview=False):
             main.cell(row,3).alignment = Alignment(horizontal="center",vertical="center",wrap_text=True)
     book.save(path)
     _set_cached_values(path,cache)
-    verify(path,expected,cache)
+    verify(path,expected,cache,kis_multiples=kis_multiples)
 
 
-def verify(path, expected, cache):
+def verify(path, expected, cache, *, kis_multiples=None):
     book = load_workbook(path,data_only=True)
     main = book[MAIN]
     if main.freeze_panes!="D9" or main.max_row!=8+len(expected):
@@ -359,3 +369,11 @@ def verify(path, expected, cache):
             raise ValueError("보고서 가격·BPS 연결 대사 실패")
     if not all(same(main[address].value,value) for address,value in cache.items()):
         raise ValueError("보고서 밸류에이션 수식 대사 실패")
+    if kis_multiples is not None:
+        audit_rows = {row[0]: row[19:21] for row in book[PRICES].iter_rows(min_row=7, values_only=True)}
+        if set(audit_rows) != found:
+            raise ValueError("KIS 참고 배수 종목 대사 실패")
+        for symbol, measured in audit_rows.items():
+            correct = [present(value) for value in kis_multiples.get(symbol, (None, None))]
+            if not all(same(left, right) for left, right in zip(measured, correct)):
+                raise ValueError("KIS 참고 배수 저장값 대사 실패")
