@@ -1,0 +1,81 @@
+name: FMP access diagnostic (no delivery)
+
+on:
+  push:
+    branches: [diagnostics/fmp-402-20261204]
+    paths: ['.github/workflows/fmp-402-diagnostic.yml']
+
+permissions: {}
+
+jobs:
+  probe:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/diagnostics/fmp-402-20261204'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check FMP production endpoints without exporting data
+        env:
+          FMP_API_KEY: ${{ secrets.FMP_API_KEY }}
+        run: |
+          python3 - <<'PY'
+          import http.client
+          import json
+          import os
+          from urllib.parse import urlencode
+          
+          PRICE = "historical-price-eod/non-split-adjusted"
+          PROBES = (
+              ("price", PRICE, "AAPL", {"from": "2026-12-01", "to": "2026-12-02"}),
+              ("price", PRICE, "ANT", {"from": "2026-12-01", "to": "2026-12-02"}),
+              ("market_cap", "historical-market-capitalization", "AAPL", {"from": "2026-12-02", "to": "2026-12-02"}),
+              ("quarterly_ratios", "ratios", "AAPL", {"period": "quarter", "limit": 4}),
+              ("annual_estimates", "analyst-estimates", "AAPL", {"period": "annual", "page": 0, "limit": 10}),
+              ("price", PRICE, "8035.T", {"from": "2026-12-02", "to": "2026-12-03"}),
+              ("price", PRICE, "2330.TW", {"from": "2026-12-02", "to": "2026-12-03"}),
+              ("price", PRICE, "IFX.DE", {"from": "2026-12-01", "to": "2026-12-02"}),
+          )
+          
+          def classify(code, raw, symbol):
+              if code != 200:
+                  return {
+                      401: "authentication_rejected",
+                      402: "payment_or_access_rejected",
+                      403: "forbidden",
+                      404: "not_found",
+                      429: "rate_limited",
+                  }.get(code, "other_http")
+              try:
+                  rows = json.loads(raw)
+              except (UnicodeError, ValueError):
+                  return "invalid_json"
+              if not isinstance(rows, list):
+                  return "unexpected_shape"
+              return "matching_rows" if any(isinstance(r, dict) and r.get("symbol") == symbol for r in rows) else "no_matching_rows"
+          
+          def probe(key, endpoint, symbol, params):
+              connection = http.client.HTTPSConnection("financialmodelingprep.com", timeout=10)
+              try:
+                  query = urlencode({"symbol": symbol, "apikey": key, **params})
+                  connection.request("GET", f"/stable/{endpoint}?{query}")
+                  with connection.getresponse() as response:
+                      code = response.status
+                      return code, classify(code, response.read(1048577) if code == 200 else b"", symbol)
+              except (OSError, http.client.HTTPException, ValueError):
+                  return None, "transport_error"
+              finally:
+                  connection.close()
+          
+          def main():
+              key = os.environ.get("FMP_API_KEY")
+              if not key:
+                  raise SystemExit("FMP_API_KEY missing")
+              for label, endpoint, symbol, params in PROBES:
+                  code, result = probe(key, endpoint, symbol, params)
+                  print(json.dumps({"api": label, "ticker": symbol, "status": code, "result": result}), flush=True)
+                  if code in (401, 429):
+                      print("Stopped after authentication rejection or rate limit.", flush=True)
+                      break
+          
+          if __name__ == "__main__":
+              main()
+          PY
