@@ -52,3 +52,10 @@
 ```
 
 `kind`는 `consensus` 또는 `actual`이고, 영업손익이 있는 경우 `operating_metric`은 `operating_income` 또는 `EBIT`입니다. `eps`, `revenue`, `net`, `operating` 중 확인된 값을 기록합니다. `operating_previous`, `operating_yoy`는 출처에서 같은 지표가 확인될 때 기록합니다. 이 피드의 확정 실적은 전망 배수에 사용하지 않습니다. EBIT만 확인된 항목의 POR는 미산출입니다. `대체출처 대사` 시트에서 공개 YoY와 재계산 YoY의 차이를 확인할 수 있습니다.
+## FMP 없이 미국·일본 시세 테스트
+
+**Actions → Overseas valuation → Run workflow**에서 `kis_preview`를 선택합니다. `sample`은 나스닥·뉴욕·도쿄 상장 종목 6개를 조회합니다. `us_japan`은 승인 목록에서 같은 거래소의 전체 종목(현재 305개)을 조회합니다. `report_date`를 비우면 한국 시간으로 오늘을 기준일로 사용합니다. 이 옵션은 수동 시세 테스트를 실행합니다.
+
+한국투자증권 공식 해외주식 기간별시세 API에서 종목마다 한 요청으로 완료된 두 정규장 날짜의 비수정 종가와 최신 거래량을 확인합니다. API의 일시적인 오류에는 기존 제한된 재시도 규칙을 적용합니다. 미국·일본 외 시장은 호출 대상에서 제외합니다. 기존 `KIS_APP_KEY`와 `KIS_APP_SECRET`을 사용하며 FMP나 외부 사이트를 호출하지 않습니다. [한국투자증권 해외주식 기간별시세 예제](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/overseas_stock/dailyprice/chk_dailyprice.py)
+
+거래소 달력에 따라 16:25 KST에 이미 종료된 현지 정규장만 구분하여 기록합니다. 컨센서스·시총·BPS는 `미확인`, 입력이 필요한 밸류에이션 배수는 `미산출`로 표시합니다. 테스트 엑셀을 임시로 만들어 검증하며, GitHub에는 종목 수·시장별 시세 확인 수·호출 횟수 등 실행 상태만 남습니다. 실제 텔레그램 전송은 정규 리포트 실행에서 이루어집니다.

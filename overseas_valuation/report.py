@@ -166,7 +166,7 @@ def autosize(sheet, header_row, cache=None):
         sheet.column_dimensions[column[0].column_letter].width = min(limit, max(9, max(widths) + 4))
 
 
-def build(path, stocks, mapping, data, cutoff):
+def build(path, stocks, mapping, data, cutoff, *, price_preview=False):
     book = Workbook()
     main = book.active
     main.title = MAIN
@@ -176,11 +176,14 @@ def build(path, stocks, mapping, data, cutoff):
     headings = HEADERS.copy()
     if alternative:
         headings[19], headings[22] = "FY26 순이익", "FY26 영업이익·EBIT"
-    note(main, 2, "해외주식 밸류에이션")
+    note(main, 2, "[테스트] 미국·일본 정규장 시세" if price_preview else "해외주식 밸류에이션")
     note(main, 3, f"{len(stocks)}종목 · {cutoff:%Y-%m-%d %H:%M} KST 기준 현지 정규장 종가 · R열 FY27 EPS PER 순위")
     note(main, 4, "시가총액은 현지 통화 억 단위, 순이익·영업이익은 보고 통화 백만 단위입니다.")
-    note(main, 5, "BPS는 확인된 최근 결산 잔액입니다. 확정 실적과 EBIT 기준 POR는 미산출로 표시합니다." if alternative else
-         "BPS는 확인된 최근 결산 잔액입니다. FMP 이익 전망은 조정 기준이며 EBIT에는 제공처 모델값이 포함됩니다.")
+    if price_preview:
+        note(main, 5, "한국투자증권 일봉 시세 테스트입니다. 시총·BPS·컨센서스는 미확인으로 표시합니다.")
+    else:
+        note(main, 5, "BPS는 확인된 최근 결산 잔액입니다. 확정 실적과 EBIT 기준 POR는 미산출로 표시합니다." if alternative else
+             "BPS는 확인된 최근 결산 잔액입니다. FMP 이익 전망은 조정 기준이며 EBIT에는 제공처 모델값이 포함됩니다.")
     note(main, 6, "기업 요약의 전망 우선순위는 매출, 영업이익·EBIT, 순이익, EPS입니다.")
     for left, right, title in [(1,2,"종목"), (3,3,"기업 개요와 성장 전망"), (4,7,"종목코드와 시세 기준"),
             (8,13,"가격과 거래량"), (14,19,"EPS 컨센서스와 PER"), (20,25,"순이익과 영업이익 전망"),
@@ -206,8 +209,11 @@ def build(path, stocks, mapping, data, cutoff):
         note(sheet,2,title)
         header(sheet,6,headers)
         sheet.freeze_panes = "A7"
-    note(earnings,3,"공개 실적, 컨센서스, 영업이익과 EBIT는 자료 기준에서 구분합니다." if alternative else
-         "연도별 같은 통화·회계 기간의 FMP 전망값끼리 YoY를 대사합니다. EBIT는 FMP 제공 산식 포함.")
+    if price_preview:
+        note(earnings, 3, "컨센서스 조회를 생략한 테스트입니다.")
+    else:
+        note(earnings,3,"공개 실적, 컨센서스, 영업이익과 EBIT는 자료 기준에서 구분합니다." if alternative else
+             "연도별 같은 통화·회계 기간의 FMP 전망값끼리 YoY를 대사합니다. EBIT는 FMP 제공 산식 포함.")
     if audit is not None:
         note(audit,2,"연간 이익 YoY 대사")
         note(audit,3,"같은 출처의 전년 금액과 공개 YoY를 비교합니다. 0.10%p 초과 차이는 검토가 필요합니다.")
@@ -243,7 +249,9 @@ def build(path, stocks, mapping, data, cutoff):
         prices.append([stock.symbol,stock.name,stock.exchange,stock.currency,item.day.isoformat(),item.previous_day.isoformat(),
             present(item.close),present(item.previous),present(item.volume),present(item.cap),present(item.bps),
             item.book_day.isoformat() if item.book_day else MISSING,item.book_currency or MISSING,item.checked,
-            source(PRICE,stock.symbol),source(CAP,stock.symbol),source(RATIOS,stock.symbol),stock.profile,issue])
+            item.price_source if price_preview else source(PRICE,stock.symbol),
+            MISSING if price_preview else source(CAP,stock.symbol),
+            MISSING if price_preview else source(RATIOS,stock.symbol),stock.profile,issue])
         main.append([place,stock.name,summary(stock,item),stock.symbol,stock.exchange,stock.currency,item.day.isoformat(),
             present(item.close),present(item.previous),None,present(item.volume),present(scaled(item.cap,1e8)),
             (fy27.fiscal_period or fy27.end.isoformat()) if fy27 else MISSING])

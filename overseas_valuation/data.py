@@ -74,6 +74,7 @@ class ReportData:
     book_currency: str = ""
     checked: str = ""
     forecasts: dict[int, Forecast] = field(default_factory=dict)
+    price_source: str = ""
 
 
 def number(value):
