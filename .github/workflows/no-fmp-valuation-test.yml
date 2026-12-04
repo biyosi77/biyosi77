@@ -1,0 +1,191 @@
+name: No-FMP valuation smoke test
+on:
+  push:
+    branches: [diagnostics/no-fmp-valuation-20261204]
+    paths: ['.github/workflows/no-fmp-valuation-test.yml']
+permissions: {}
+jobs:
+  smoke:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/diagnostics/no-fmp-valuation-20261204'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Install workbook dependency
+        run: python3 -m pip install --disable-pip-version-check openpyxl==3.1.5
+      - name: Build and reopen a temporary workbook without FMP or Telegram
+        env:
+          KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
+          KIS_APP_SECRET: ${{ secrets.KIS_APP_SECRET }}
+          HAS_AUTHORIZED_FEED: ${{ secrets.OVERSEAS_CONSENSUS_URL != '' && '1' || '' }}
+        run: |
+          python3 - <<'PY'
+          import http.client as h
+          import io,json,math,os,re,time,unittest
+          from html import unescape
+          from pathlib import Path
+          from urllib.parse import urlencode
+          from openpyxl import Workbook,load_workbook
+          
+          assert not os.getenv("FMP_API_KEY")
+          KIS="openapi.koreainvestment.com"
+          TW="www.twse.com.tw"
+          SEC="www.sec.gov"
+          HOSTS={KIS,TW,SEC}
+          S=[("ANT","NAS","ANT","20261203","USD"),("AAPL","NAS","AAPL","20261203","USD"),("8035.T","TSE","8035","20261204","JPY"),("300620.SZ","SZS","300620","20261204","CNY"),("0700.HK","HKS","00700","20261204","HKD"),("2330.TW","","2330","20261204","TWD")]
+          counts={}
+          
+          def req(host,path,params=None,headers=None,body=None,html=False):
+              assert host in HOSTS
+              counts[host]=counts.get(host,0)+1
+              c=h.HTTPSConnection(host,port=9443 if host==KIS else 443,timeout=12)
+              try:
+                  target=path+("?" + urlencode(params) if params else "")
+                  c.request("POST" if body else "GET",target,body=body,headers=headers or {})
+                  with c.getresponse() as r:
+                      if r.status!=200:return "HTTP"+str(r.status),None
+                      limit=12_000_000 if html else 2_000_000
+                      b=r.read(limit+1)
+                      if len(b)>limit:return "too_large",None
+                      return "ok", b.decode("utf-8",errors="replace") if html else json.loads(b)
+              except (OSError,ValueError,h.HTTPException):return "transport_or_parse",None
+              finally:c.close()
+          
+          def n(x):
+              if isinstance(x,bool):return None
+              try:
+                  v=float(str(x).replace(",",""))
+                  return v if math.isfinite(v) else None
+              except (TypeError,ValueError):return None
+          
+          def ratio(price, den):
+              return price/den if price and price>0 and den and den>0 else None
+          
+          def outcome(price, den):
+              if den is not None and den<=0:return None,"nonpositive_denominator"
+              v=ratio(price,den)
+              return (v,"calculated") if v is not None else (None,"not_verified")
+          
+          def forward(price,eps,actual=False):
+              return (None,"unverified_estimate") if actual or eps is None else outcome(price,eps)
+          
+          def direct(price, snap, mult, per_share):
+              if not price: return None,"close_unverified"
+              if per_share is not None and per_share<=0:return None,"nonpositive_denominator"
+              if snap is not None and math.isclose(price,snap,rel_tol=1e-8) and mult and mult>0:
+                  return mult,"source_ratio_close_matched"
+              v=ratio(price,per_share)
+              return (v,"recalculated_using_KIS_per_share_basis") if v is not None else (None,"not_verified")
+          
+          def yyyy(s):
+              p=re.split(r"[^0-9]+",str(s).strip())
+              if len(p)==3 and all(p):
+                  y,m,d=map(int,p)
+                  return f"{(y+1911 if y<1911 else y):04d}{m:02d}{d:02d}"
+              return str(s).replace("-","").replace("/","")
+          
+          def kis(path,tr,p,auth):
+              if not auth:return "not_authenticated",{}
+              st,d=req(KIS,"/uapi/overseas-price/v1/quotations/"+path,p,{**auth,"tr_id":tr})
+              if st!="ok" or not isinstance(d,dict):return st if st!="ok" else "schema",{}
+              if str(d.get("rt_cd"))!="0":
+                  v=str(d.get("msg_cd",""))
+                  return ("KIS_"+v if re.fullmatch(r"[A-Z]{2,4}[0-9]{4,6}",v) else "KIS_rejected"),{}
+              return "ok",d
+          
+          def tw_result(day):
+              pstat,p=req(TW,"/rwd/en/afterTrading/STOCK_DAY",{"date":day,"stockNo":"2330","response":"json"})
+              close=None
+              if isinstance(p,dict) and p.get("stat")=="OK" and re.search(r"\b2330\b",str(p.get("title",""))):
+                  f=p.get("fields",[])
+                  r=[a for a in p.get("data",[]) if isinstance(a,list) and len(a)>6 and yyyy(a[0])==day]
+                  if len(r)==1 and len(f)>6 and f[6].lower()=="closing price":close=n(r[0][6])
+              vstat,v=req(TW,"/rwd/zh/afterTrading/BWIBBU_d",{"date":day,"selectType":"ALL","response":"json"})
+              twpe=twpb=None
+              if isinstance(v,dict) and v.get("stat")=="OK" and yyyy(v.get("date",""))==day:
+                  f=v.get("fields",[])
+                  required=("證券代號","本益比","股價淨值比")
+                  if all(k in f for k in required):
+                      i,j,k=map(f.index,required)
+                      hits=[r for r in v.get("data",[]) if isinstance(r,list) and len(r)>max(i,j,k) and r[i]=="2330"]
+                      if len(hits)==1:twpe,twpb=n(hits[0][j]),n(hits[0][k])
+                  else:vstat="schema_mismatch"
+              elif vstat=="ok":vstat="date_or_schema_mismatch"
+              return close,twpe,twpb,pstat,vstat
+          
+          def sec_ant():
+              headers={"User-Agent":"biyosi77 public filing diagnostics (github.com/biyosi77/biyosi77)","Accept-Encoding":"identity"}
+              st1,d=req(SEC,"/Archives/edgar/data/2130357/000162828026074944/anthropicpbc-424b4.htm",headers=headers,html=True)
+              st2,e=req(SEC,"/Archives/edgar/data/2130357/000162828026075973/ant-20261119.htm",headers=headers,html=True)
+              def clean(s):return re.sub(r"\s+"," ",unescape(re.sub(r"<[^>]*>"," ",s or "")))
+              d,e=clean(d),clean(e)
+              live=all(x in d for x in ("141.1 billion","7,730,103,996","5,636,538,278","104,039")) and "147,000,000" in e and "exercise in full" in e
+              return 141.1e9/(7730103996+5636538278), "SEC_live_verified" if live else "SEC_reviewed_inputs_preloaded", st1+"/"+st2
+          
+          class Smoke(unittest.TestCase):
+              def test_fmp_excluded(self):
+                  self.assertNotIn("financialmodelingprep.com",HOSTS)
+                  self.assertFalse(os.getenv("FMP_API_KEY"))
+              def test_denominators(self):
+                  self.assertEqual(outcome(100,-1),(None,"nonpositive_denominator"))
+                  self.assertEqual(forward(100,None),(None,"unverified_estimate"))
+                  self.assertEqual(forward(100,5,True),(None,"unverified_estimate"))
+                  self.assertEqual(forward(100,5),(20,"calculated"))
+              def test_date_price_and_basis(self):
+                  self.assertEqual(yyyy("115/12/04"),"20261204")
+                  self.assertEqual(direct(100,105,22,5),(20,"recalculated_using_KIS_per_share_basis"))
+                  self.assertEqual(direct(None,100,22,5),(None,"close_unverified"))
+          
+          def main():
+              buf=io.StringIO()
+              check=unittest.TextTestRunner(stream=buf).run(unittest.defaultTestLoader.loadTestsFromTestCase(Smoke))
+              assert check.wasSuccessful()
+              key=os.getenv("KIS_APP_KEY","").strip().strip("'\"")
+              sec=os.getenv("KIS_APP_SECRET","").strip().strip("'\"")
+              ks,p=req(KIS,"/oauth2/tokenP",headers={"Content-Type":"application/json","User-Agent":"Mozilla/5.0"},
+                       body=json.dumps({"grant_type":"client_credentials","appkey":key,"appsecret":sec})) if key and sec else ("missing",{})
+              auth={"authorization":"Bearer "+p["access_token"],"appkey":key,"appsecret":sec,"custtype":"P","User-Agent":"Mozilla/5.0"} if isinstance(p,dict) and p.get("access_token") else None
+              antbv,ant_source,sec_status=sec_ant()
+              w=Workbook(); ws=w.active; ws.title="Valuation"
+              ws.append(("Ticker","Market date","Verified close","Basic PE","PE status","Latest-book PB","PB status","IPO pro forma PB","IPO source","FY27E PE","FY27E status"))
+              for ticker,ex,symbol,day,cur in S:
+                  cp=pe=pb=ipob=None; ps=bs="not_verified"; pstat=vstat="not_called"; src=""
+                  if ex:
+                      base={"AUTH":"","EXCD":ex,"SYMB":symbol}
+                      pstat,p=kis("dailyprice","HHDFS76240000",{**base,"GUBN":"0","BYMD":day,"MODP":"0"},auth)
+                      rows=p.get("output2",[])
+                      hits=[a for a in rows if isinstance(a,dict) and str(a.get("xymd"))==day] if isinstance(rows,list) else []
+                      if len(hits)==1:cp=n(hits[0].get("clos"))
+                      time.sleep(.4)
+                      vstat,v=kis("price-detail","HHDFS76200200",base,auth)
+                      d=v.get("output",{})
+                      if isinstance(d,dict) and str(d.get("curr","")).upper()==cur:
+                          snap=n(d.get("last"))
+                          pe,ps=direct(cp,snap,n(d.get("perx")),n(d.get("epsx")))
+                          pb,bs=direct(cp,snap,n(d.get("pbrx")),n(d.get("bpsx")))
+                      time.sleep(.4)
+                  else:
+                      cp,a,b,pstat,vstat=tw_result(day)
+                      pe,ps=(a,"TWSE_official_exact_date") if cp and a and a>0 else (None,"not_verified")
+                      pb,bs=(b,"TWSE_official_exact_date") if cp and b and b>0 else (None,"not_verified")
+                  if ticker=="ANT":
+                      pe,ps,pb,bs=None,"GAAP_loss_no_PE",None,"regular_book_unverified_or_pre_IPO"
+                      ipob=ratio(cp,antbv)
+                      src=ant_source if ipob is not None else ""
+                  f,fs=forward(cp,None)
+                  ws.append((ticker,day,cp,pe,ps,pb,bs,ipob,src,f,fs))
+                  print("RESULT "+json.dumps(dict(ticker=ticker,day=day,close=bool(cp),pe=bool(pe),pb=bool(pb),ipo_pb=bool(ipob),
+                        ipo_source=src,pe_status=ps,pb_status=bs,fy27=f is not None,price_response=pstat,basic_response=vstat)),flush=True)
+              path=Path(os.environ["RUNNER_TEMP"])/"no-fmp-smoke.xlsx"
+              w.save(path)
+              q=load_workbook(path,read_only=True).active
+              rows=list(q.values)
+              assert len(rows)==len(S)+1 and all(r[9] is None for r in rows[1:])
+              assert "BPS" not in rows[0] and rows[1][3] is None
+              assert not any(x not in HOSTS for x in counts)
+              print("SUMMARY "+json.dumps({"workbook_roundtrip":True,"rows":len(rows)-1,
+                    "fixture_tests":check.testsRun,"kis_token":bool(auth),"kis_token_response":ks,
+                    "configured_consensus":bool(os.getenv("HAS_AUTHORIZED_FEED")),
+                    "sec_responses":sec_status,"fmp_calls":0,"source_calls":counts}),flush=True)
+          
+          if __name__=="__main__":main()
+          PY
