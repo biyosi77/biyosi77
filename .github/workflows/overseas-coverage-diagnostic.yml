@@ -10,12 +10,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 4
     steps:
-      - name: Test KIS, TWSE and the configured consensus feed
+      - name: Test KIS for ANT and AAPL only
         env:
           KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
           KIS_APP_SECRET: ${{ secrets.KIS_APP_SECRET }}
-          OVERSEAS_CONSENSUS_URL: ${{ secrets.OVERSEAS_CONSENSUS_URL }}
-          OVERSEAS_CONSENSUS_TOKEN: ${{ secrets.OVERSEAS_CONSENSUS_TOKEN }}
+
+
         run: |
           python3 - <<'PY'
           import http.client as h
@@ -25,17 +25,8 @@ jobs:
           from urllib.parse import urlencode, urlsplit
           
           SAMPLES = [
+           ("USA","ANT","NAS","ANT","20261202","USD"),
            ("USA","AAPL","NAS","AAPL","20261202","USD"),
-           ("JPN","8035.T","TSE","8035","20261203","JPY"),
-           ("CHN","300620.SZ","SZS","300620","20261203","CNY"),
-           ("HKG","0700.HK","HKS","00700","20261203","HKD"),
-           ("TWN","2330.TW","","2330","20261203","TWD"),
-           ("FRA","SU.PA","","","20261202","EUR"),
-           ("DEU","IFX.DE","","","20261202","EUR"),
-           ("NLD","ASM.AS","","","20261202","EUR"),
-           ("ITA","PRY.MI","","","20261202","EUR"),
-           ("BEL","SOLB.BR","","","20261202","EUR"),
-           ("DNK","NKT.CO","","","20261202","DKK"),
           ]
           
           def request(host,path,params=None,headers=None,body=None,port=None):
