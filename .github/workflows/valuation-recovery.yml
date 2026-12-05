@@ -1,11 +1,12 @@
 name: Valuation close recovery
 on:
   schedule:
-    # UTC 07:17/07:37 = KST 16:17/16:37.
-    - cron: '17,37 7 * * 1-5'
-  workflow_dispatch:
+    # 17:31 and 17:51 KST, weekdays
+    - cron: '31 8 * * 1-5'
+    - cron: '51 8 * * 1-5'
 permissions:
   contents: write
+  actions: read
 jobs:
   recovery:
     uses: ./.github/workflows/valuation.yml
