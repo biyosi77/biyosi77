@@ -38,7 +38,9 @@ jobs:
           from valuation.archive import ArchiveError, archive_drive, archive_notion
 
           today = datetime.now(ZoneInfo("Asia/Seoul")).date()
-          filename = f"valuation_{today:%Y%m%d}_archive_test_{os.environ['GITHUB_RUN_ID']}.xlsx"
+          run_id = os.environ["GITHUB_RUN_ID"]
+          attempt = os.environ["GITHUB_RUN_ATTEMPT"]
+          filename = f"valuation_{today:%Y%m%d}_archive_test_{run_id}_{attempt}.xlsx"
           report = Path(os.environ["RUNNER_TEMP"]) / filename
           workbook = Workbook()
           workbook.active.title = "보관 테스트"
