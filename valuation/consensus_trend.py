@@ -3,11 +3,15 @@
 import json
 import math
 import re
+from copy import copy
 from dataclasses import dataclass
 from datetime import datetime
 
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
+from openpyxl.utils.cell import quote_sheetname
+from openpyxl.worksheet.hyperlink import Hyperlink
+from openpyxl.worksheet.table import TableColumn
 
 
 METRICS = (
@@ -18,6 +22,8 @@ METRICS = (
 WINDOWS = ("1개월전", "3개월전", "6개월전", "1년전")
 MISSING = "미확인"
 SHEET = "컨센서스 시계열"
+SUMMARY = "컨센서스 변화"
+DETAIL_FIRST_ROW = 5
 
 
 @dataclass(frozen=True)
@@ -140,9 +146,53 @@ def add_sheet(book, rows):
     widths = (12, 12, 12, 9, 14, 27, 19, 9, *([15] * 13), 60, 36)
     for col, width in enumerate(widths, 1):
         sheet.column_dimensions[get_column_letter(col)].width = width
-    for row in sheet.iter_rows(min_row=5):
+    for row in sheet.iter_rows(min_row=DETAIL_FIRST_ROW):
         for cell in row[8:17]:
             cell.number_format = "#,##0.00"
         for cell in row[17:21]:
             cell.number_format = "0.000%"
     return sheet
+
+
+def add_summary_links(main, ordered_codes, first_row, details):
+    """Link each selected stock's report row to its operating-income detail."""
+    targets = {}
+    for detail_row, cells in enumerate(details, DETAIL_FIRST_ROW):
+        code, period, basis, _, _, _, metric = cells[:7]
+        if metric not in ("영업이익", MISSING):
+            continue
+        change = cells[17]
+        value = MISSING
+        if isinstance(change, (int, float)):
+            rounded = round(change * 100, 2)
+            value = f"{rounded:+.2f}%" if rounded else "0.00%"
+        location = f"{quote_sheetname(SHEET)}!A{detail_row}"
+        tooltip = (f"{code} · {period} {basis} 영업이익 · 1개월 전 대비" if metric == "영업이익"
+                   else f"{code} · 컨센서스 시계열 조회 상태")
+        targets[code] = (f"{SUMMARY} {value}", location, tooltip)
+
+    main["AH8"] = "영업이익 · 1개월 전 대비"
+    main["AH8"]._style = copy(main["AD8"]._style)
+    main["AH9"] = SUMMARY
+    main["AH9"]._style = copy(main["AG9"]._style)
+    main.column_dimensions["AH"].width = 31
+    table = main.tables["ValuationTable"]
+    table.tableColumns.append(TableColumn(id=34, name=SUMMARY))
+    table.ref = f"A9:AH{first_row + len(ordered_codes) - 1}"
+    if table.autoFilter is not None:
+        table.autoFilter.ref = table.ref
+
+    linked = {}
+    for row, code in enumerate(ordered_codes, first_row):
+        if code not in targets:
+            continue
+        value, location, tooltip = targets[code]
+        cell = main.cell(row, 34, value)
+        cell._style = copy(main.cell(row, 33)._style)
+        font = copy(cell.font)
+        font.color = "0563C1"
+        font.underline = "single"
+        cell.font = font
+        cell.hyperlink = Hyperlink(ref=cell.coordinate, location=location, tooltip=tooltip, display=value)
+        linked[cell.coordinate] = (value, location)
+    return linked

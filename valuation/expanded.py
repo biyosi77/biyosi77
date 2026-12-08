@@ -10,7 +10,7 @@ from openpyxl.utils import get_column_letter, column_index_from_string
 from openpyxl.worksheet.table import TableColumn
 
 from .api import DataError
-from .consensus_trend import SHEET as TREND_SHEET, add_sheet, sheet_rows
+from .consensus_trend import SHEET as TREND_SHEET, add_sheet, add_summary_links, sheet_rows
 from .returns import append_returns, DATES
 from .workbook import MAIN, RAW, FIRST, _set_cached_values, metric, yoy, yoy_formula
 
@@ -330,8 +330,10 @@ def build_expanded(old_file, output, day, quotes, previous_day, previous, consen
     output=Path(output)
     trends = {code: consensus[code] for code in ordered if include_trends and "trend_reason" in consensus[code]}
     trend_rows = sheet_rows(trends)
+    trend_links = {}
     if trend_rows:
         add_sheet(book, trend_rows)
+        trend_links = add_summary_links(main, ordered, FIRST, trend_rows)
     output.parent.mkdir(parents=True,exist_ok=True)
     book.save(output)
     _set_cached_values(output, cache, audit_cache=audit_cache)
@@ -355,6 +357,10 @@ def build_expanded(old_file, output, day, quotes, previous_day, previous, consen
         if len(saved) != len(trend_rows) or any(not same_yoy(a, b, tolerance=1e-8)
                 for row, expected in zip(saved, trend_rows) for a, b in zip(row, expected)):
             raise DataError("saved FnGuide consensus trend values could not be verified")
+        for address, (value, location) in trend_links.items():
+            cell = check[MAIN][address]
+            if cell.value != value or cell.hyperlink is None or cell.hyperlink.location != location:
+                raise DataError("saved FnGuide consensus trend link could not be verified")
     for row, code in enumerate(ordered, FIRST):
         if any(not same_yoy(check[MAIN].cell(row, 30 + i).value, value)
                for i, value in enumerate(return_values[code])):
