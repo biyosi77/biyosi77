@@ -2,11 +2,8 @@ name: KRX 2027 valuation
 
 on:
   schedule:
-    # Same-day regular-session close; verify exact KIS KRX(J) 15:30 minute bars.
-    # Explicit UTC: 07:00 UTC = 16:00 Asia/Seoul, Monday-Friday.
-    - cron: '0 7 * * 1-5'
-    # Start runners early at 11:17/12:17 KST and wait locally for the same close.
-    - cron: '17 2,3 * * 1-5'
+    # 17:11 KST, weekdays
+    - cron: '11 8 * * 1-5'
   workflow_call:
   workflow_dispatch:
     inputs:
@@ -38,6 +35,7 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 concurrency:
   group: krx-valuation-delivery
@@ -46,7 +44,7 @@ concurrency:
 jobs:
   valuation:
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ github.event.schedule == '17 2,3 * * 1-5' && 330 || 25 }}
+    timeout-minutes: 45
     env:
       TZ: Asia/Seoul
       TRADE_DATE: ${{ inputs.trade_date }}
@@ -75,6 +73,14 @@ jobs:
       - name: Core tests
         if: github.event_name == 'workflow_dispatch'
         run: python -m pytest valuation/tests -q
+      - name: Pin scheduled run creation date (including queued runs and reruns)
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          created=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
+          test -n "$created"
+          echo "SCHEDULE_CREATED_AT=$created" >> "$GITHUB_ENV"
       - name: Build, validate, and optionally send
         run: python -m valuation.run
       - name: Archive the validated report in Drive and Notion
