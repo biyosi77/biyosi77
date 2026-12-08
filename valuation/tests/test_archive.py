@@ -1,0 +1,97 @@
+import hashlib
+import json
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+
+from valuation.archive import ArchiveError, archive_drive, archive_notion, report_from_run, request
+
+
+REPORT = Path("valuation_20261208_close.xlsx")
+DATA = b"verified workbook bytes"
+DATA_SOURCE_ID = "e1a1d3a4-7b84-40ce-9b58-e1eef57d033f"
+
+
+def test_archive_uses_only_verified_production_report_and_prefers_private_copy(tmp_path):
+    output = tmp_path / "output"
+    output.mkdir()
+    log = output / "run.json"
+    assert report_from_run(output, tmp_path) is None
+    for status in ("validated", "market_closed", "duplicate_blocked", "failed"):
+        log.write_text(json.dumps({"status": status, "file": REPORT.name}))
+        assert report_from_run(output, tmp_path) is None
+    log.write_text(json.dumps({"archive_ready": True, "file": REPORT.name}))
+    assert report_from_run(output, tmp_path) == output / REPORT
+    log.write_text(json.dumps({"archive_ready": True, "file": REPORT.name, "consensus_trend": {"selected": 149}}))
+    assert report_from_run(output, tmp_path) == tmp_path / "valuation-private" / REPORT
+
+
+def reply(status, data=None):
+    return Mock(status_code=status, json=Mock(return_value=data))
+
+
+def test_drive_reuses_existing_identical_file_and_rejects_conflicting_bytes():
+    session = Mock()
+    credential = json.dumps({"client_id": "id", "client_secret": "secret", "refresh_token": "refresh"})
+    folder = {"id": "folder"}
+    saved = {"id": "saved-file", "md5Checksum": hashlib.md5(DATA, usedforsecurity=False).hexdigest(),
+             "webViewLink": "https://drive.google.com/file/d/saved-file/view"}
+    for file_data in (DATA, b"different report"):
+        session.request.reset_mock()
+        session.request.side_effect = [
+            reply(200, {"access_token": "access"}), reply(200, {"files": [folder]}), reply(200, {"files": [saved]}),
+        ]
+        if file_data == DATA:
+            assert archive_drive(session, REPORT, file_data, credential) == saved["webViewLink"]
+        else:
+            with pytest.raises(ArchiveError, match="different workbook"):
+                archive_drive(session, REPORT, file_data, credential)
+        assert [call.args[0] for call in session.request.call_args_list] == ["POST", "GET", "GET"]
+
+
+def test_drive_verifies_upload_that_was_already_created():
+    session = Mock()
+    credential = json.dumps({"client_id": "id", "client_secret": "secret", "refresh_token": "refresh"})
+    session.request.side_effect = [
+        reply(200, {"access_token": "access"}), reply(200, {"files": [{"id": "folder"}]}),
+        reply(200, {"files": []}), reply(200, {"ids": ["reserved-file"]}), reply(409),
+        reply(200, {"id": "reserved-file", "md5Checksum": hashlib.md5(DATA, usedforsecurity=False).hexdigest()}),
+    ]
+    assert archive_drive(session, REPORT, DATA, credential).endswith("/reserved-file/view")
+    upload = session.request.call_args_list[4]
+    assert DATA in upload.kwargs["data"]
+    assert b'"id": "reserved-file"' in upload.kwargs["data"]
+
+
+def test_notion_attaches_the_original_workbook_and_does_not_duplicate_existing():
+    session = Mock()
+    drive_url = "https://drive.google.com/file/d/verified/view"
+    session.request.side_effect = [
+        reply(200, {"results": []}), reply(200, {"id": "upload"}), reply(200, {"status": "uploaded"}),
+        reply(200, {"id": "page"}),
+    ]
+    archive_notion(session, REPORT, DATA, "2026-12-08", "token", DATA_SOURCE_ID, drive_url)
+    assert session.request.call_args_list[2].kwargs["files"]["file"][:2] == (REPORT.name, DATA)
+    body = session.request.call_args_list[3].kwargs["json"]
+    assert body["parent"]["data_source_id"] == DATA_SOURCE_ID
+    assert body["properties"]["엑셀 원본"]["files"][0]["file_upload"]["id"] == "upload"
+    assert body["properties"]["Google Drive"]["url"] == drive_url
+    assert body["properties"]["거래일"]["date"]["start"] == "2026-12-08"
+    existing = {"id": "page", "properties": {
+        "엑셀 원본": {"files": [{"name": REPORT.name}]},
+        "Google Drive": {"url": drive_url},
+        "파일 지문": {"rich_text": [{"plain_text": hashlib.sha256(DATA).hexdigest()}]},
+    }}
+    session.request.reset_mock()
+    session.request.side_effect = [reply(200, {"results": [existing]})]
+    archive_notion(session, REPORT, DATA, "2026-12-08", "token", DATA_SOURCE_ID, drive_url)
+    session.request.assert_called_once()
+
+
+def test_request_errors_never_print_provider_payload():
+    session = Mock()
+    session.request.return_value = reply(403, {"message": "user credentials"})
+    with pytest.raises(ArchiveError, match="Drive lookup: HTTP 403") as failure:
+        request(session, "GET", "https://example.com", "Drive lookup")
+    assert "credentials" not in str(failure.value)
