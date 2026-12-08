@@ -17,7 +17,7 @@ def dataset():
         "header": [{"ID": "ACC_NM", "NM": "2026/12/07"}, {"ID": "VAL1", "NM": "당기순이익"},
                    *[{"ID": f"VAL{i}", "NM": window} for i, window in enumerate(WINDOWS, 2)]],
         "data": [{"ACC_NM": label, "VAL1": "120.25", "VAL2": "100.10", "VAL3": "0",
-                  "VAL4": "-", "VAL5": "-10"} for label, _ in METRICS],
+                  "VAL4": "-", "VAL5": "80"} for label, _ in METRICS],
     }
 
 
@@ -41,9 +41,19 @@ def test_embedded_trend_needs_no_extra_request_and_saves_source_dates(tmp_path):
         assert sheet["F5"].value == CHECKED
         assert sheet["I5"].value == 120.25
         assert sheet["N5"].value == pytest.approx(20.15)
+        assert [cell.value for cell in sheet["Q4":"T4"][0]] == [
+            "3개월전 변화율", "1개월전 변화율", "6개월전 변화율", "1년전 변화율",
+        ]
+        assert sheet["Q5"].value == "미확인"
         assert sheet["R5"].value == pytest.approx(120.25 / 100.10 - 1)
         assert sheet["S5"].value == "미확인"
+        assert sheet["T5"].value == pytest.approx(120.25 / 80 - 1)
+        assert sheet["U5"].value == pytest.approx(40.25)
         assert sheet["V5"].value == SOURCE
+        assert sheet.freeze_panes == "J5"
+        assert sheet.sheet_properties.tabColor.rgb == "FF92D050"
+        assert all(cell.number_format == "0.00%" for cell in sheet["Q5":"T5"][0])
+        assert all(sheet[address].fill.fgColor.rgb == "FFFFF2CC" for address in ("I4", "I5", "R4", "R5"))
 
 
 def test_requested_fiscal_period_uses_explicit_screen_parameters(monkeypatch):
@@ -69,5 +79,6 @@ def test_missing_or_nonpositive_baselines_keep_percent_empty():
     assert metric_change(17, -5) == (22, None)
     assert metric_change(None, 9) == (None, None)
     assert selected_codes("005930, 005930 000660", {"005930", "000660"}) == ("005930", "000660")
+    assert selected_codes(" all ", {"005930": {}, "000660": {}}) == ("005930", "000660")
     with pytest.raises(ValueError, match="종목코드"):
         selected_codes("999999", {"005930"})

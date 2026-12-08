@@ -20,10 +20,13 @@ METRICS = (
     ("목표주가", "원"), ("투자의견(점수)", "점"),
 )
 WINDOWS = ("1개월전", "3개월전", "6개월전", "1년전")
+RATE_WINDOW_ORDER = (1, 0, 2, 3)
 MISSING = "미확인"
 SHEET = "컨센서스 시계열"
 SUMMARY = "컨센서스 변화"
 DETAIL_FIRST_ROW = 5
+HIGHLIGHT_COLUMNS = (9, 18)
+HIGHLIGHT = PatternFill("solid", fgColor="FFFFF2CC")
 
 
 @dataclass(frozen=True)
@@ -43,6 +46,8 @@ def period_parameter(value):
 
 
 def selected_codes(value, universe):
+    if value.strip().lower() == "all":
+        return tuple(universe)
     codes = tuple(dict.fromkeys(re.findall(r"[^,\s]+", value)))
     if any(not re.fullmatch(r"\d{6}", code) or code not in universe for code in codes):
         raise ValueError("컨센서스 시계열 대상은 국내 밸류에이션 목록의 6자리 종목코드여야 합니다")
@@ -120,8 +125,9 @@ def sheet_rows(items):
             current, *history = trend.values[name]
             changes = [metric_change(current, prior) for prior in history]
             rows.append([code, trend.period, trend.basis, "연간", trend.reference_date, trend.checked_at,
-                         name, unit, current, *history, *[v[0] for v in changes], *[v[1] for v in changes],
-                         trend.source, "확인" if current is not None else "현재값 미확인"])
+                         name, unit, current, *history, *[delta for delta, _ in changes[:3]],
+                         *[changes[index][1] for index in RATE_WINDOW_ORDER],
+                         changes[3][0], trend.source, "확인" if current is not None else "현재값 미확인"])
     return [[MISSING if value is None else value for value in row] for row in rows]
 
 
@@ -131,26 +137,31 @@ def add_sheet(book, rows):
     sheet.append(["조회일과 FnGuide 표 기준일을 함께 기록합니다. 비교값과의 차이는 원자료 자릿수로 계산합니다."])
     sheet.append(["당기순이익은 FnGuide 시계열 표 항목입니다. 밸류에이션 본표의 연결 지배주주 순이익과 기준을 확인하세요."])
     sheet.append(["종목코드", "결산기", "재무 기준", "주기", "표 기준일", "조회시각(KST)", "지표", "단위",
-                  "현재", *WINDOWS, *[f"{w} 차이" for w in WINDOWS], *[f"{w} 변화율" for w in WINDOWS],
-                  "출처", "상태"])
+                  "현재", *WINDOWS, *[f"{w} 차이" for w in WINDOWS[:3]],
+                  *[f"{WINDOWS[index]} 변화율" for index in RATE_WINDOW_ORDER],
+                  f"{WINDOWS[3]} 차이", "출처", "상태"])
     for row in rows:
         sheet.append(row)
-    sheet.freeze_panes = "C5"
+    sheet.sheet_properties.tabColor = "FF92D050"
+    sheet.freeze_panes = "J5"
     sheet.auto_filter.ref = f"A4:W{sheet.max_row}"
     sheet.sheet_view.showGridLines = False
     for cell in sheet[4]:
-        cell.fill = PatternFill("solid", fgColor="1E344A")
-        cell.font = Font(name="맑은 고딕", bold=True, color="FFFFFF")
+        highlighted = cell.column in HIGHLIGHT_COLUMNS
+        cell.fill = HIGHLIGHT if highlighted else PatternFill("solid", fgColor="1E344A")
+        cell.font = Font(name="맑은 고딕", bold=True, color="1E344A" if highlighted else "FFFFFF")
         cell.alignment = Alignment(horizontal="center")
     sheet["A1"].font = Font(name="맑은 고딕", bold=True, size=15, color="1E344A")
     widths = (12, 12, 12, 9, 14, 27, 19, 9, *([15] * 13), 60, 36)
     for col, width in enumerate(widths, 1):
         sheet.column_dimensions[get_column_letter(col)].width = width
     for row in sheet.iter_rows(min_row=DETAIL_FIRST_ROW):
-        for cell in row[8:17]:
+        for cell in (*row[8:16], row[20]):
             cell.number_format = "#,##0.00"
-        for cell in row[17:21]:
-            cell.number_format = "0.000%"
+        for cell in row[16:20]:
+            cell.number_format = "0.00%"
+        for column in HIGHLIGHT_COLUMNS:
+            row[column - 1].fill = HIGHLIGHT
     return sheet
 
 

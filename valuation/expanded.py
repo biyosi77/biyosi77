@@ -53,6 +53,7 @@ def build_expanded(old_file, output, day, quotes, previous_day, previous, consen
     old = load_workbook(old_file, data_only=True)
     book = load_workbook(REFERENCE)
     main, raw, audit = book.worksheets
+    main.sheet_properties.tabColor = "FFFFFF00"
     original = old[RAW]
     codes = {str(original.cell(row, 2).value): row for row in range(FIRST, original.max_row + 1)}
     if set(codes) != set(quotes) or set(codes) != set(previous) or set(codes) != set(consensus):

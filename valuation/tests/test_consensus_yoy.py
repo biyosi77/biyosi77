@@ -79,6 +79,7 @@ def test_all_yoy_formula_references_follow_stock_code_after_per_sort(tmp_path, t
     values = load_workbook(path, data_only=True)
     main, _, audit = formulas.worksheets[:3]
     main_values, raw, audit_values = values.worksheets[:3]
+    assert main.sheet_properties.tabColor.rgb == "FFFFFF00"
     assert main["C10"].value != codes[0]
     rows = {main.cell(row, 3).value: row for row in range(FIRST, main.max_row + 1)}
     if include_trend:
