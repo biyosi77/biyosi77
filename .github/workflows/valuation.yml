@@ -77,6 +77,13 @@ jobs:
         run: python -m pytest valuation/tests -q
       - name: Build, validate, and optionally send
         run: python -m valuation.run
+      - name: Archive the validated report in Drive and Notion
+        if: ${{ !cancelled() && vars.VALUATION_ARCHIVE_ENABLED == 'true' }}
+        env:
+          VALUATION_GOOGLE_OAUTH: ${{ secrets.VALUATION_GOOGLE_OAUTH }}
+          VALUATION_NOTION_TOKEN: ${{ secrets.VALUATION_NOTION_TOKEN }}
+          VALUATION_NOTION_DATA_SOURCE_ID: ${{ secrets.VALUATION_NOTION_DATA_SOURCE_ID }}
+        run: python -m valuation.archive
       - name: Preserve report and sanitized log
         if: always()
         uses: actions/upload-artifact@v4

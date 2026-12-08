@@ -1,0 +1,199 @@
+"""Archive the daily private workbook without depending on Telegram delivery."""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import time
+from datetime import datetime
+from pathlib import Path
+from uuid import UUID, uuid4
+from zipfile import is_zipfile
+
+import requests
+
+
+XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+DRIVE = "https://www.googleapis.com/drive/v3"
+DRIVE_UPLOAD = "https://www.googleapis.com/upload/drive/v3/files"
+GOOGLE_TOKEN = "https://oauth2.googleapis.com/token"
+NOTION = "https://api.notion.com/v1"
+REPORT_NAME = re.compile(r"valuation_(\d{8})_close\.xlsx")
+MAX_UPLOAD = 5 * 1024 * 1024
+
+
+class ArchiveError(RuntimeError):
+    pass
+
+
+def request(session, method, url, operation, *, attempts=1, accepted=(), **kwargs):
+    for attempt in range(attempts):
+        try:
+            response = session.request(method, url, timeout=(5, 25), **kwargs)
+        except requests.RequestException:
+            status = None
+        else:
+            status = response.status_code
+            if status in accepted:
+                return None
+            if 200 <= status < 300:
+                return response.json()
+        if attempt + 1 == attempts or status not in (None, 429, 500, 502, 503, 504):
+            reason = f"HTTP {status}" if status else "network response not confirmed"
+            raise ArchiveError(f"{operation}: {reason}")
+        delay = response.headers.get("Retry-After", "") if status else ""
+        time.sleep(min(10, int(delay)) if delay.isdigit() else 2 ** attempt)
+
+
+def find_drive_file(session, headers, key, parent):
+    result = request(session, "GET", f"{DRIVE}/files", "Drive lookup", attempts=3, headers=headers,
+                     params={"q": f"'{parent}' in parents and trashed = false and "
+                                  f"appProperties has {{ key='valuationArchiveKey' and value='{key}' }}",
+                             "fields": "nextPageToken,files(id,webViewLink,md5Checksum)", "pageSize": 2})
+    if len(result["files"]) > 1 or result.get("nextPageToken"):
+        raise ArchiveError("Drive lookup: duplicate archive entries")
+    return next(iter(result["files"]), None)
+
+
+def archive_drive(session, report, data, credential):
+    client = json.loads(credential)
+    token = request(session, "POST", GOOGLE_TOKEN, "Google authentication", attempts=3, data={
+        "grant_type": "refresh_token", **{k: client[k] for k in ("client_id", "client_secret", "refresh_token")},
+    })["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+    folder = find_drive_file(session, headers, "krx-valuation-folder-v1", "root")
+    if folder is None:
+        folder = request(session, "POST", f"{DRIVE}/files", "Drive create folder", headers=headers, json={
+            "name": "국내주식 밸류에이션 보관함", "mimeType": "application/vnd.google-apps.folder",
+            "appProperties": {"valuationArchiveKey": "krx-valuation-folder-v1"},
+        })
+    saved = find_drive_file(session, headers, report.name, folder["id"])
+    if saved is None:
+        file_id = request(session, "GET", f"{DRIVE}/files/generateIds", "Drive allocate file ID",
+                          attempts=3, headers=headers, params={"count": 1})["ids"][0]
+        metadata = {"id": file_id, "name": report.name, "parents": [folder["id"]],
+                    "appProperties": {"valuationArchiveKey": report.name}}
+        boundary = uuid4().hex
+        content = (f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n"
+                   f"{json.dumps(metadata)}\r\n--{boundary}\r\nContent-Type: {XLSX}\r\n\r\n").encode()
+        content += data + f"\r\n--{boundary}--\r\n".encode()
+        fields = "id,webViewLink,md5Checksum"
+        saved = request(session, "POST", DRIVE_UPLOAD, "Drive upload", attempts=3, accepted=(409,),
+                        headers={**headers, "Content-Type": f"multipart/related; boundary={boundary}"},
+                        params={"uploadType": "multipart", "fields": fields}, data=content)
+        if saved is None:
+            saved = request(session, "GET", f"{DRIVE}/files/{file_id}", "Drive verify upload",
+                            attempts=3, headers=headers, params={"fields": fields})
+    if saved.get("md5Checksum") != hashlib.md5(data, usedforsecurity=False).hexdigest():
+        raise ArchiveError("Drive has a different workbook for this trading date")
+    return saved.get("webViewLink") or f"https://drive.google.com/file/d/{saved['id']}/view"
+
+
+def find_notion_page(session, headers, source, name):
+    found = request(session, "POST", f"{NOTION}/data_sources/{source}/query", "Notion lookup",
+                    attempts=3, headers=headers, json={
+                        "filter": {"property": "보고서", "title": {"equals": name}}, "page_size": 2,
+                    })
+    if found.get("has_more") or len(found["results"]) > 1:
+        raise ArchiveError("Notion lookup: duplicate archive entries")
+    return next(iter(found["results"]), None)
+
+
+def archive_notion(session, report, data, day, token, source, drive_url):
+    source = UUID(source)
+    headers = {"Authorization": f"Bearer {token}", "Notion-Version": "2025-09-03"}
+    page = find_notion_page(session, headers, source, report.name)
+    fingerprint = hashlib.sha256(data).hexdigest()
+    properties = {}
+    if page:
+        saved_fingerprint = "".join(part["plain_text"] for part in page["properties"]["파일 지문"]["rich_text"])
+        if saved_fingerprint != fingerprint:
+            raise ArchiveError("Notion has a different workbook for this trading date")
+    else:
+        properties["파일 지문"] = {"rich_text": [{"text": {"content": fingerprint}}]}
+    if drive_url and (page is None or not page["properties"]["Google Drive"]["url"]):
+        properties["Google Drive"] = {"url": drive_url}
+    if page is None or not page["properties"]["엑셀 원본"]["files"]:
+        upload_id = request(session, "POST", f"{NOTION}/file_uploads", "Notion allocate upload", headers=headers,
+                            json={"mode": "single_part", "filename": report.name, "content_type": XLSX})["id"]
+        uploaded = request(session, "POST", f"{NOTION}/file_uploads/{upload_id}/send", "Notion upload",
+                           headers=headers, files={"file": (report.name, data, XLSX)})
+        if uploaded["status"] != "uploaded":
+            raise ArchiveError("Notion upload was not confirmed")
+        properties["엑셀 원본"] = {"files": [
+            {"name": report.name, "type": "file_upload", "file_upload": {"id": upload_id}},
+        ]}
+    if page is None:
+        properties.update({"보고서": {"title": [{"text": {"content": report.name}}]},
+                           "거래일": {"date": {"start": day}}})
+        try:
+            request(session, "POST", f"{NOTION}/pages", "Notion create archive entry", headers=headers,
+                    json={"parent": {"type": "data_source_id", "data_source_id": str(source)}, "properties": properties})
+        except ArchiveError:
+            saved = find_notion_page(session, headers, source, report.name)
+            if (not saved or not saved["properties"]["엑셀 원본"]["files"]
+                    or "".join(part["plain_text"]
+                               for part in saved["properties"]["파일 지문"]["rich_text"]) != fingerprint):
+                raise
+    elif properties:
+        request(session, "PATCH", f"{NOTION}/pages/{page['id']}", "Notion update archive entry",
+                headers=headers, json={"properties": properties})
+
+
+def report_from_run(folder, runner_temp):
+    log = folder / "run.json"
+    if not log.is_file():
+        return None
+    metadata = json.loads(log.read_text(encoding="utf-8"))
+    if metadata.get("archive_ready") is not True:
+        return None
+    name = metadata["file"]
+    if not REPORT_NAME.fullmatch(name):
+        raise ArchiveError("unexpected validated report name")
+    if metadata.get("consensus_trend") and runner_temp:
+        return Path(runner_temp) / "valuation-private" / name
+    return folder / name
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--file", type=Path, help="Retry archive using an already verified Telegram workbook")
+    args = parser.parse_args()
+    try:
+        report = args.file or report_from_run(Path(os.getenv("OUTPUT_DIR", "valuation-output")),
+                                              os.getenv("RUNNER_TEMP"))
+        if report is None:
+            print("Archive skipped: no verified production report in this run")
+            return 0
+        name = REPORT_NAME.fullmatch(report.name)
+        if not name or not is_zipfile(report) or report.stat().st_size > MAX_UPLOAD:
+            raise ArchiveError("archive needs a valuation_YYYYMMDD_close.xlsx workbook no larger than 5 MiB")
+        day = datetime.strptime(name[1], "%Y%m%d").date().isoformat()
+        data = report.read_bytes()
+    except (ArchiveError, OSError, ValueError, KeyError) as exc:
+        print(f"Archive input failed ({type(exc).__name__})")
+        return 1
+
+    failures = 0
+    drive_url = None
+    with requests.Session() as session:
+        for label, upload in (
+            ("Google Drive", lambda: archive_drive(session, report, data, os.environ["VALUATION_GOOGLE_OAUTH"])),
+            ("Notion", lambda: archive_notion(session, report, data, day, os.environ["VALUATION_NOTION_TOKEN"],
+                                               os.environ["VALUATION_NOTION_DATA_SOURCE_ID"], drive_url)),
+        ):
+            try:
+                result = upload()
+                if label == "Google Drive":
+                    drive_url = result
+                print(f"{label}: archive verified")
+            except (ArchiveError, ValueError, KeyError, TypeError) as exc:
+                failures += 1
+                reason = str(exc) if isinstance(exc, ArchiveError) else type(exc).__name__
+                print(f"::error::{label} archive failed ({reason})")
+    return int(failures > 0)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

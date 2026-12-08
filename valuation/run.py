@@ -283,6 +283,9 @@ def main(argv=None):
             return 0
         verify_close_quotes(quotes, rows, day)
         verify_close_file(out, rows, quotes, day)
+        if not args.test_send:
+            log["archive_ready"] = True
+            write_log(folder, "run.json", log)
         verify_send_day(day, allow_historical=allow_historical)
         telegram = Telegram(private=True)
         telegram.check_permission()

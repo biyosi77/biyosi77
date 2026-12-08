@@ -32,6 +32,23 @@ FnGuide 컨센서스 화면의 현재, 1개월 전, 3개월 전, 6개월 전, 1�
 전송 문구에 [테스트]를 표시합니다.
 기본 예약은 16:00 KST이며 대기·복구 예약은 앞 절의 동작을 따릅니다.
 
+### Google Drive와 Notion 자동 보관
+
+정상 종가 실행에서 검증한 엑셀 원본을 텔레그램 단계 이후 두 곳에 보관합니다. Google Drive의 내 드라이브에 전용 폴더를 만들고, Notion의 거래일별 행에 엑셀을 직접 첨부합니다. Drive 업로드도 성공하면 해당 파일 링크를 Notion에 기록합니다. 두 업로드는 각각 시도하며 실패는 Actions의 보관 단계에 기록됩니다. 종가 자료가 검증됐으면 텔레그램 단계 실패 후에도 보관을 시도합니다. 테스트 전송, dry-run, 휴장일, 종가 검증 실패에서는 보관을 건너뜁니다.
+
+1. Google Cloud에서 **Google Drive API**를 사용 설정합니다. Google Auth Platform에서 OAuth 앱을 구성하고 **웹 애플리케이션** 유형의 클라이언트를 만듭니다. 승인된 리디렉션 URI에 `https://developers.google.com/oauthplayground`를 등록합니다.
+2. [Google OAuth Playground](https://developers.google.com/oauthplayground/) 설정에서 **Use your own OAuth credentials**를 선택하고 만든 클라이언트 ID와 Secret을 입력합니다. 범위 입력란에 `https://www.googleapis.com/auth/drive.file`을 입력해 보관할 Google 계정으로 인증한 뒤 **Exchange authorization code for tokens**를 누릅니다. refresh token을 사용합니다. 외부 OAuth 앱을 테스트 상태로 두면 이 범위의 refresh token은 7일 후 만료되므로 계속 운영하려면 앱의 게시 상태를 확인합니다. [Google 인증 문서](https://developers.google.com/identity/protocols/oauth2#expiration)
+3. [Notion 연결 관리](https://www.notion.so/my-integrations)에서 내부 연결을 만들고 콘텐츠 읽기·삽입·수정 권한을 부여합니다. 비공개 보관함의 **⋯ → 연결**에서 이 연결을 추가합니다. DB는 제목 `보고서`, 날짜 `거래일`, 파일 `엑셀 원본`, URL `Google Drive`, 텍스트 `파일 지문` 속성을 사용합니다. 연결 토큰과 DB의 데이터 소스 ID를 준비합니다. [Notion 연결 안내](https://developers.notion.com/guides/get-started/create-a-notion-integration)
+4. [GitHub Actions Secrets](https://github.com/biyosi77/biyosi77/settings/secrets/actions)에 `VALUATION_GOOGLE_OAUTH`, `VALUATION_NOTION_TOKEN`, `VALUATION_NOTION_DATA_SOURCE_ID`를 등록합니다. 첫 번째 값에는 아래 세 필드를 가진 JSON을 입력합니다. 값은 GitHub Secret 입력 화면에서만 다룹니다.
+
+```json
+{"client_id":"...", "client_secret":"...", "refresh_token":"..."}
+```
+
+5. [GitHub Actions Variables](https://github.com/biyosi77/biyosi77/settings/variables/actions)에서 `VALUATION_ARCHIVE_ENABLED`를 `true`로 설정합니다. 다음 정상 실행의 **Archive the validated report in Drive and Notion** 단계와 두 보관처에서 파일명 및 거래일을 확인합니다.
+
+원본 보관은 최대 5 MiB의 엑셀 파일을 지원합니다. 같은 거래일과 같은 파일은 재실행해도 파일이나 행을 추가하지 않습니다. 이미 저장된 날짜에 바이트가 다른 파일을 넣으면 해당 보관처에서 충돌을 표시합니다. 보관만 재시도할 때는 텔레그램에서 받은 당일 엑셀 원본과 위 세 환경변수를 사용해 `python -m valuation.archive --file "파일경로"`를 실행합니다. 이 명령은 주가나 컨센서스를 다시 조회하지 않습니다.
+
 현재 실행 기준 (2026-11-04 변경)
 오전 선행 실행은 16:00 KST까지 대기한 뒤 15:30 KRX 정규장 종가를 수집합니다.
 오후 기본 예약은 16:00 KST (UTC 07:00), 복구 확인은 16:17/16:37 KST입니다.
