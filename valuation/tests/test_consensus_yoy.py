@@ -6,6 +6,7 @@ from openpyxl import load_workbook
 
 from valuation.api import Quote
 from valuation.consensus import parse_annual_page
+from valuation.consensus_trend import METRICS, Trend
 from valuation.expanded import REFERENCE, build_expanded
 from valuation.workbook import FIRST
 from valuation.returns import load_snapshot, DATES, PAIRS, price_return
@@ -64,14 +65,38 @@ def test_all_yoy_formula_references_follow_stock_code_after_per_sort(tmp_path, t
         consensus[code] = {"years": years, "source": "FnGuide", "checked": "KST", "reason": ""}
 
     path = tmp_path / "expanded.xlsx"
+    include_trend = template == REFERENCE
+    if include_trend:
+        consensus[codes[0]].update(
+            trend=Trend("2026-12", "연결", "2026-11-06", "2026-11-09T16:00:00+09:00", "FnGuide",
+                        {name: (120, 100, 95, 85, 80) for name, _ in METRICS}),
+            trend_reason="",
+        )
+        consensus[codes[2]]["trend_reason"] = "시계열 표 확인 실패"
     summary = build_expanded(template, path, date(2026, 11, 9), quotes, date(2026, 11, 6), quotes, consensus)
     assert summary["total_stocks"] == len(codes)
     formulas = load_workbook(path)
     values = load_workbook(path, data_only=True)
-    main, _, audit = formulas.worksheets
-    main_values, raw, audit_values = values.worksheets
+    main, _, audit = formulas.worksheets[:3]
+    main_values, raw, audit_values = values.worksheets[:3]
+    assert main.sheet_properties.tabColor.rgb == "FFFFFF00"
     assert main["C10"].value != codes[0]
     rows = {main.cell(row, 3).value: row for row in range(FIRST, main.max_row + 1)}
+    if include_trend:
+        assert summary["consensus_trend"] == {"selected": 2, "verified": 1}
+        trend = values["컨센서스 시계열"]
+        for code, label, metric in ((codes[0], "+20.00%", "영업이익"), (codes[2], "미확인", "미확인")):
+            cell = main_values[f"AH{rows[code]}"]
+            assert cell.value == f"컨센서스 변화 {label}"
+            sheet_name, target = cell.hyperlink.location.split("!")
+            assert sheet_name == "'컨센서스 시계열'"
+            assert cell.hyperlink.target is None
+            detail_row = trend[target].row
+            assert trend.cell(detail_row, 1).value == code
+            assert trend.cell(detail_row, 7).value == metric
+            if code == codes[0]:
+                assert trend.cell(detail_row, 14).value == 20
+        assert main_values[f"AH{rows[codes[1]]}"].value is None
     for code, row in rows.items():
         raw_row = codes.index(code) + FIRST
         assert main_values.cell(row, 4).value == quotes[code].volume
@@ -80,7 +105,8 @@ def test_all_yoy_formula_references_follow_stock_code_after_per_sort(tmp_path, t
         assert raw.cell(raw_row, 65).value == f"evidence {code}"
     assert raw.tables["SourceTable"].ref == f"A9:BU{len(codes) + 9}"
     assert len(raw.tables["SourceTable"].tableColumns) == 73
-    assert main.tables["ValuationTable"].ref == f"A9:AG{len(codes) + 9}"
+    last_column = "AH" if include_trend else "AG"
+    assert main.tables["ValuationTable"].ref == f"A9:{last_column}{len(codes) + 9}"
     snapshot = load_snapshot()
     for code, row in rows.items():
         source_row = codes.index(code) + FIRST

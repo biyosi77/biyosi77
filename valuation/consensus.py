@@ -9,10 +9,12 @@ from urllib.parse import urlencode
 import requests
 
 from .api import KST, DataError
+from .consensus_trend import available_periods, page_value, parse_table
 
 BASE = "https://wcomp.fnguide.com/CompanyInfo/"
 ANNUAL_PAGE = BASE + "Consensus"
 ROE_ENDPOINT = BASE + "getSnpFinancial"
+TREND_ENDPOINT = BASE + "getCnsTrend"
 HEADERS = {"User-Agent": "Mozilla/5.0", "Cache-Control": "no-cache"}
 
 
@@ -88,18 +90,41 @@ def parse_annual_page(html, code):
     return years, identity[2]
 
 
-def _get(session, url):
-    response = session.get(url, headers=HEADERS, timeout=15)
+def _get(session, url, headers=HEADERS):
+    response = session.get(url, headers=headers, timeout=15)
     if response.status_code in (401, 403, 429):
         raise DataError(f"FnGuide access restricted: HTTP {response.status_code}")
     response.raise_for_status()
     return response
 
 
-def fetch_consensus(codes, day, session=None):
+def read_trend(session, page, code, basis, period, checked, source, *, extra=True):
+    periods = available_periods(page)
+    period = period or periods[0]
+    if period not in periods:
+        raise ValueError("해당 연간 결산기의 시계열을 FnGuide에서 제공하지 않습니다")
+    if period == periods[0]:
+        dataset = page_value(page, "cnsTrend")
+    else:
+        if not extra:
+            raise ValueError("FnGuide 추가 결산기 조회 중단")
+        url = TREND_ENDPOINT + "?" + urlencode({
+            "cmp_cd": code, "consol_typ": basis, "freq_typ": "Y",
+            "select_gsym": period, "data_typ": "1",
+        })
+        time.sleep(0.6)
+        headers = {**HEADERS, "Referer": source, "X-Requested-With": "XMLHttpRequest"}
+        dataset = _get(session, url, headers).json()["dataset"]
+        source = url
+        checked = datetime.now(KST).isoformat(timespec="seconds")
+    return parse_table(dataset, period=period, basis=basis, checked=checked, source=source)
+
+
+def fetch_consensus(codes, day, session=None, *, trend_codes=(), trend_period=None):
     """Fetch a new FnGuide snapshot. The report trade date is not a historical cutoff."""
     session = session or requests.Session()
     result = {}
+    trend_extra = True
     for index, code in enumerate(codes):
         if index:
             time.sleep(0.6)
@@ -113,6 +138,19 @@ def fetch_consensus(codes, day, session=None):
             item["reason"] = f"FnGuide 연간 표 확인 실패 ({type(exc).__name__})"
         finally:
             item["checked"] = datetime.now(KST).isoformat(timespec="seconds")
+
+        if code in trend_codes:
+            item["trend_reason"] = "FnGuide 페이지 확인 실패"
+            if not item["reason"]:
+                try:
+                    item["trend"] = read_trend(session, page.text, code, basis, trend_period,
+                                               item["checked"], source, extra=trend_extra)
+                    item["trend_reason"] = ""
+                except DataError:
+                    trend_extra = False
+                    item["trend_reason"] = "FnGuide 추가 결산기 접근 제한"
+                except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError) as exc:
+                    item["trend_reason"] = f"시계열 표 확인 실패 ({type(exc).__name__})"
 
         years = item["years"]
         if not any(v.get(metric) is not None for y, v in years.items() if y > 2025
