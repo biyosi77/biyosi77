@@ -36,6 +36,10 @@ FnGuide 컨센서스 화면의 현재, 1개월 전, 3개월 전, 6개월 전, 1�
 
 정상 종가 실행에서 검증한 엑셀 원본을 텔레그램 단계 이후 두 곳에 보관합니다. Google Drive의 내 드라이브에 전용 폴더를 만들고, Notion의 거래일별 행에 엑셀을 직접 첨부합니다. Drive 업로드도 성공하면 해당 파일 링크를 Notion에 기록합니다. 두 업로드는 각각 시도하며 실패는 Actions의 보관 단계에 기록됩니다. 종가 자료가 검증됐으면 텔레그램 단계 실패 후에도 보관을 시도합니다. 테스트 전송, dry-run, 휴장일, 종가 검증 실패에서는 보관을 건너뜁니다.
 
+본인 계정만 사용하는 장기 운영에는 **Google 개인 모드**를 사용합니다. 개인 모드에는 외부 테스트 모드의 7일 만료가 적용되지 않습니다. 새 개인 모드 프로젝트에서 Drive API를 사용 설정하고, 데스크톱 OAuth 클라이언트에서 로컬 루프백과 PKCE로 `drive.file` 범위에 동의해 refresh token을 얻습니다. `VALUATION_GOOGLE_OAUTH` 형식은 아래와 같습니다. Google 권한을 직접 철회하는 등 토큰이 만료되면 다시 발급해 이 Secret을 교체합니다. [Google 개인 모드 안내](https://support.google.com/cloud/answer/15544987?hl=en#personal_mode) · [데스크톱 인증 안내](https://developers.google.com/identity/protocols/oauth2/native-app)
+
+외부 앱으로 시험 연결하는 경우에는 다음 절차를 사용할 수 있습니다. Notion 연결과 GitHub 등록은 두 방식에서 공통입니다.
+
 1. Google Cloud에서 **Google Drive API**를 사용 설정합니다. Google Auth Platform에서 OAuth 앱을 구성하고 **웹 애플리케이션** 유형의 클라이언트를 만듭니다. 승인된 리디렉션 URI에 `https://developers.google.com/oauthplayground`를 등록합니다.
 2. [Google OAuth Playground](https://developers.google.com/oauthplayground/) 설정에서 **Use your own OAuth credentials**를 선택하고 만든 클라이언트 ID와 Secret을 입력합니다. 범위 입력란에 `https://www.googleapis.com/auth/drive.file`을 입력해 보관할 Google 계정으로 인증한 뒤 **Exchange authorization code for tokens**를 누릅니다. refresh token을 사용합니다. 외부 OAuth 앱을 테스트 상태로 두면 이 범위의 refresh token은 7일 후 만료되므로 계속 운영하려면 앱의 게시 상태를 확인합니다. [Google 인증 문서](https://developers.google.com/identity/protocols/oauth2#expiration)
 3. [Notion 연결 관리](https://www.notion.so/my-integrations)에서 내부 연결을 만들고 콘텐츠 읽기·삽입·수정 권한을 부여합니다. 비공개 보관함의 **⋯ → 연결**에서 이 연결을 추가합니다. DB는 제목 `보고서`, 날짜 `거래일`, 파일 `엑셀 원본`, URL `Google Drive`, 텍스트 `파일 지문` 속성을 사용합니다. 연결 토큰과 DB의 데이터 소스 ID를 준비합니다. [Notion 연결 안내](https://developers.notion.com/guides/get-started/create-a-notion-integration)
