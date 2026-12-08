@@ -10,6 +10,7 @@ from openpyxl.utils import get_column_letter, column_index_from_string
 from openpyxl.worksheet.table import TableColumn
 
 from .api import DataError
+from .consensus_trend import SHEET as TREND_SHEET, add_sheet, sheet_rows
 from .returns import append_returns, DATES
 from .workbook import MAIN, RAW, FIRST, _set_cached_values, metric, yoy, yoy_formula
 
@@ -48,7 +49,7 @@ def prior_close(market, codes, day):
     raise DataError("previous trading day not verified")
 
 
-def build_expanded(old_file, output, day, quotes, previous_day, previous, consensus):
+def build_expanded(old_file, output, day, quotes, previous_day, previous, consensus, *, include_trends=True):
     old = load_workbook(old_file, data_only=True)
     book = load_workbook(REFERENCE)
     main, raw, audit = book.worksheets
@@ -327,6 +328,10 @@ def build_expanded(old_file, output, day, quotes, previous_day, previous, consen
     from openpyxl.workbook.properties import CalcProperties
     book.calculation = CalcProperties(fullCalcOnLoad=True)
     output=Path(output)
+    trends = {code: consensus[code] for code in ordered if include_trends and "trend_reason" in consensus[code]}
+    trend_rows = sheet_rows(trends)
+    if trend_rows:
+        add_sheet(book, trend_rows)
     output.parent.mkdir(parents=True,exist_ok=True)
     book.save(output)
     _set_cached_values(output, cache, audit_cache=audit_cache)
@@ -345,11 +350,18 @@ def build_expanded(old_file, output, day, quotes, previous_day, previous, consen
                 raise DataError("saved volume provenance mismatch")
     if any(not same_yoy(check[audit.title][address].value, value) for address, value in audit_cache.items()):
         raise DataError("saved YoY audit values could not be verified")
+    if trend_rows:
+        saved = list(check[TREND_SHEET].iter_rows(min_row=5, values_only=True))
+        if len(saved) != len(trend_rows) or any(not same_yoy(a, b, tolerance=1e-8)
+                for row, expected in zip(saved, trend_rows) for a, b in zip(row, expected)):
+            raise DataError("saved FnGuide consensus trend values could not be verified")
     for row, code in enumerate(ordered, FIRST):
         if any(not same_yoy(check[MAIN].cell(row, 30 + i).value, value)
                for i, value in enumerate(return_values[code])):
             raise DataError("saved fixed-date return mismatch")
     return {"total_stocks":len(codes),"successful_prices":sum(q.price is not None and q.shares is not None for q in quotes.values()),
+        **({"consensus_trend": {"selected": len(trends), "verified": sum("trend" in v for v in trends.values())}}
+           if trends else {}),
         "missing":[c for c in ordered if quotes[c].price is None or quotes[c].shares is None],
         "missing_volume":[c for c in ordered if quotes[c].volume is None],
         "fixed_returns": {"dates": DATES, "verified_stocks": sum(

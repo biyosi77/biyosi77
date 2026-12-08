@@ -16,6 +16,7 @@ from .delivery import DeliveryError, DuplicateDelivery, Ledger, Telegram
 from .workbook import MAIN, RAW, build, records
 from .expanded import build_expanded, prior_close
 from .consensus import fetch_consensus
+from .consensus_trend import period_parameter, selected_codes
 
 TEMPLATE = Path(__file__).parent / "template" / "valuation_universe_149.xlsx"
 CLOSE_CRON = "0 7 * * 1-5"
@@ -83,6 +84,8 @@ def argument_parser():
     parser.add_argument("--resend", action="store_true", default=flag(os.getenv("RESEND", "false")))
     parser.add_argument("--fixture-template-prices", action="store_true")
     parser.add_argument("--output-dir", default=os.getenv("OUTPUT_DIR", "valuation-output"))
+    parser.add_argument("--consensus-trend-codes", default=os.getenv("VALUATION_CONSENSUS_TREND_CODES", ""))
+    parser.add_argument("--consensus-trend-period", default=os.getenv("VALUATION_CONSENSUS_TREND_PERIOD", ""))
     return parser
 
 
@@ -105,6 +108,8 @@ def fixture_quotes(workbook, rows):
 
 def caption(day, slot, summary, test=False, delayed=False):
     missing = summary["missing"]
+    trend = summary.get("consensus_trend")
+    trend_status = f"\n컨센서스 시계열 확인: {trend['verified']}/{trend['selected']}종목" if trend else ""
     suffix = ("없음" if not missing else ", ".join(missing[:12]) +
               (f" 외 {len(missing)-12}종목" if len(missing) > 12 else ""))
     return (f"{'[테스트] ' if test else ''}{'[17시 이후 지연] ' if delayed else ''}2027 밸류에이션 {day.isoformat()}\n"
@@ -112,7 +117,7 @@ def caption(day, slot, summary, test=False, delayed=False):
             f"가격·주식수 확인: {summary['successful_prices']}/{summary['total_stocks']}종목\n"
             f"26~28E 확장 밸류에이션 · 27E PER/POR 미산출: {len(summary['uncomputed_per'])}/{len(summary['uncomputed_por'])}종목\n"
             f"{'부분 누락 있음 — ' if missing else ''}가격·주식수 미확인: {suffix}\n"
-            f"정규장 거래량 미확인: {len(summary.get('missing_volume', []))}종목")
+            f"정규장 거래량 미확인: {len(summary.get('missing_volume', []))}종목{trend_status}")
 
 
 def write_log(folder, name, data):
@@ -243,16 +248,31 @@ def main(argv=None):
                                          "basis": "15:30 KST 정규장 종가",
                                          "verified_stocks": sum(q.price is not None and q.shares is not None
                                                                 for q in quotes.values()), "passed": True}
-        out = folder / f"valuation_{day:%Y%m%d}_{args.slot}.xlsx"
+        trend_codes = selected_codes(args.consensus_trend_codes, rows)
+        trend_period = period_parameter(args.consensus_trend_period) if args.consensus_trend_period else None
+        if trend_codes and (day != now.date() or args.fixture_template_prices):
+            log["consensus_trend_status"] = "skipped_noncurrent_report"
+            trend_codes = ()
+        # Keep the enriched workbook in runner temp for private delivery. The
+        # public artifact retains the original report and sanitized run log.
+        runner_temp = os.getenv("RUNNER_TEMP")
+        report_dir = Path(runner_temp) / "valuation-private" if trend_codes and runner_temp else folder
+        out = report_dir / f"valuation_{day:%Y%m%d}_{args.slot}.xlsx"
         if args.fixture_template_prices:
             summary = build(TEMPLATE, out, day, args.slot, quotes, test=True)
         else:
             previous_day, previous = prior_close(market, rows, day)
-            consensus = fetch_consensus(rows, day)
+            if trend_codes:
+                consensus = fetch_consensus(rows, day, trend_codes=trend_codes, trend_period=trend_period)
+            else:
+                consensus = fetch_consensus(rows, day)
             baseline = folder / ".verified-close-baseline.xlsx"
             try:
                 build(TEMPLATE, baseline, day, args.slot, quotes)
                 summary = build_expanded(baseline, out, day, quotes, previous_day, previous, consensus)
+                if report_dir != folder:
+                    build_expanded(baseline, folder / out.name, day, quotes, previous_day, previous,
+                                   consensus, include_trends=False)
             finally:
                 baseline.unlink(missing_ok=True)
         log.update({"status": "validated", "file": out.name, **summary,

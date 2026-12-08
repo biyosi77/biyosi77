@@ -6,6 +6,7 @@ from openpyxl import load_workbook
 
 from valuation.api import Quote
 from valuation.consensus import parse_annual_page
+from valuation.consensus_trend import METRICS, Trend
 from valuation.expanded import REFERENCE, build_expanded
 from valuation.workbook import FIRST
 from valuation.returns import load_snapshot, DATES, PAIRS, price_return
@@ -64,12 +65,24 @@ def test_all_yoy_formula_references_follow_stock_code_after_per_sort(tmp_path, t
         consensus[code] = {"years": years, "source": "FnGuide", "checked": "KST", "reason": ""}
 
     path = tmp_path / "expanded.xlsx"
+    include_trend = template == REFERENCE
+    if include_trend:
+        consensus[codes[0]].update(
+            trend=Trend("2026-12", "연결", "2026-11-06", "2026-11-09T16:00:00+09:00", "FnGuide",
+                        {name: (120, 100, 95, 85, 80) for name, _ in METRICS}),
+            trend_reason="",
+        )
     summary = build_expanded(template, path, date(2026, 11, 9), quotes, date(2026, 11, 6), quotes, consensus)
     assert summary["total_stocks"] == len(codes)
     formulas = load_workbook(path)
     values = load_workbook(path, data_only=True)
-    main, _, audit = formulas.worksheets
-    main_values, raw, audit_values = values.worksheets
+    main, _, audit = formulas.worksheets[:3]
+    main_values, raw, audit_values = values.worksheets[:3]
+    if include_trend:
+        assert summary["consensus_trend"] == {"selected": 1, "verified": 1}
+        trend = values["컨센서스 시계열"]
+        assert trend["A5"].value == codes[0]
+        assert trend["N5"].value == 20
     assert main["C10"].value != codes[0]
     rows = {main.cell(row, 3).value: row for row in range(FIRST, main.max_row + 1)}
     for code, row in rows.items():
