@@ -1,0 +1,74 @@
+name: Valuation archive connection test
+
+on:
+  push:
+    branches: ['codex/valuation-archive-smoke-20261208']
+    paths: ['.github/workflows/valuation-archive-smoke.yml', 'valuation/archive.py']
+
+permissions:
+  contents: read
+
+jobs:
+  archive-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: valuation/requirements.txt
+      - name: Install valuation dependencies
+        run: pip install -r valuation/requirements.txt
+      - name: Save a test workbook to Google Drive and Notion
+        env:
+          VALUATION_GOOGLE_OAUTH: ${{ secrets.VALUATION_GOOGLE_OAUTH }}
+          VALUATION_NOTION_TOKEN: ${{ secrets.VALUATION_NOTION_TOKEN }}
+          VALUATION_NOTION_DATA_SOURCE_ID: ${{ secrets.VALUATION_NOTION_DATA_SOURCE_ID }}
+        run: |
+          python - <<'PY'
+          import os
+          from datetime import datetime
+          from pathlib import Path
+          from zoneinfo import ZoneInfo
+
+          import requests
+          from openpyxl import Workbook
+          from valuation.archive import ArchiveError, archive_drive, archive_notion
+
+          today = datetime.now(ZoneInfo("Asia/Seoul")).date()
+          filename = f"valuation_{today:%Y%m%d}_archive_test_{os.environ['GITHUB_RUN_ID']}.xlsx"
+          report = Path(os.environ["RUNNER_TEMP"]) / filename
+          workbook = Workbook()
+          workbook.active.title = "보관 테스트"
+          workbook.active.append(["[테스트] Drive·Notion 연결 확인", today.isoformat()])
+          workbook.save(report)
+          data = report.read_bytes()
+
+          failed = False
+          drive_url = None
+          with requests.Session() as session:
+              try:
+                  drive_url = archive_drive(session, report, data, os.environ["VALUATION_GOOGLE_OAUTH"])
+                  print("Google Drive: archive verified")
+              except ArchiveError as exc:
+                  print(f"::error::Google Drive: {exc}")
+                  failed = True
+              except (KeyError, ValueError, TypeError) as exc:
+                  print(f"::error::Google Drive: {type(exc).__name__}")
+                  failed = True
+
+              try:
+                  archive_notion(session, report, data, today.isoformat(), os.environ["VALUATION_NOTION_TOKEN"],
+                                 os.environ["VALUATION_NOTION_DATA_SOURCE_ID"], drive_url)
+                  print("Notion: archive verified")
+              except ArchiveError as exc:
+                  print(f"::error::Notion: {exc}")
+                  failed = True
+              except (KeyError, ValueError, TypeError) as exc:
+                  print(f"::error::Notion: {type(exc).__name__}")
+                  failed = True
+          print(f"Test workbook: {filename}")
+          raise SystemExit(int(failed))
+          PY
