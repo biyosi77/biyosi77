@@ -343,14 +343,22 @@ def test_delivery_claim_blocks_rerun_and_marks_after_success():
     assert ledger.value["status"] == "sending"
 
 
-def test_close_delivery_uses_separate_key_and_blocks_retry(monkeypatch, tmp_path):
+@pytest.mark.parametrize("trend_selection", ["", "all"])
+def test_close_delivery_uses_separate_key_and_blocks_retry(monkeypatch, tmp_path, trend_selection):
     import valuation.run as run
     from datetime import timedelta
     monkeypatch.setattr(run, "prior_close", lambda market, rows, day:
         (day - timedelta(days=1), market.collect_verified_close(rows, day - timedelta(days=1))))
-    monkeypatch.setattr(run, "fetch_consensus", lambda rows, day: {c: {"years": {}} for c in rows})
-    monkeypatch.setattr(run, "build_expanded", lambda template, out, day, quotes, previous_day, previous, consensus:
-        run.build(run.TEMPLATE, out, day, "close", quotes))
+    def fetch_consensus(rows, day, *, trend_codes=(), trend_period=None):
+        assert tuple(trend_codes) == (tuple(rows) if trend_selection else ())
+        assert trend_period is None
+        return {code: {"years": {}} for code in rows}
+
+    def build_expanded(template, out, day, quotes, previous_day, previous, consensus, *, include_trends=True):
+        return run.build(run.TEMPLATE, out, day, "close", quotes)
+
+    monkeypatch.setattr(run, "fetch_consensus", fetch_consensus)
+    monkeypatch.setattr(run, "build_expanded", build_expanded)
     values = {"20261029_": {"status": "sent", "telegram_message_id": 173}}
     sends = []
     market_calls = []
@@ -384,6 +392,9 @@ def test_close_delivery_uses_separate_key_and_blocks_retry(monkeypatch, tmp_path
     monkeypatch.setenv("DRY_RUN", "false")
     monkeypatch.setenv("RESEND", "false")
     monkeypatch.setenv("TEST_SEND", "false")
+    monkeypatch.setenv("VALUATION_CONSENSUS_TREND_CODES", trend_selection)
+    monkeypatch.delenv("VALUATION_CONSENSUS_TREND_PERIOD", raising=False)
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path / "runner"))
     args = ["--trade-date", "2026-10-29", "--output-dir", str(tmp_path)]
     assert run.main(args) == 0
     assert values["20261029_close"]["status"] == "sent"
