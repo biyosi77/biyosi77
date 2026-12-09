@@ -10,7 +10,7 @@ from openpyxl import load_workbook
 
 from valuation.api import DataError, KIS, KRXCloseEmpty, MarketData, Quote, choose_minute, credential
 from valuation.delivery import DeliveryError, Ledger
-from valuation.run import caption, enforce_time, latest_scheduled_day, scheduled_target
+from valuation.run import SCHEDULES, caption, enforce_time
 from valuation.workbook import MAIN, RAW, build, records, yoy, yoy_formula
 
 
@@ -157,23 +157,18 @@ def test_reference_time_guard():
     with pytest.raises(ValueError):
         enforce_time(DAY, "close", datetime(2026, 10, 15, 15, 39, tzinfo=kst))
     enforce_time(DAY, "1130", datetime(2026, 10, 15, 12, 0, tzinfo=kst))
-    assert latest_scheduled_day(datetime(2026, 10, 30, 16, 0, tzinfo=kst), "close") == date(2026, 10, 30)
-    assert latest_scheduled_day(datetime(2026, 10, 31, 0, 30, tzinfo=kst), "close") == date(2026, 10, 30)
-    with pytest.raises(ValueError, match="only close"):
-        latest_scheduled_day(datetime(2026, 10, 31, 10, 47, tzinfo=kst), "1130")
 
 
-def test_single_schedule_targets_same_day_close():
-    kst = ZoneInfo("Asia/Seoul")
-    cron = "0 7 * * 1-5"
-    utc_trigger = datetime(2026, 11, 2, 7, 0, tzinfo=ZoneInfo("UTC"))
-    assert utc_trigger.astimezone(kst).hour == 16
-    assert scheduled_target(utc_trigger.astimezone(kst), cron) == ("close", date(2026, 11, 2))
-    assert scheduled_target(datetime(2026, 10, 30, 16, 0, tzinfo=kst), cron) == ("close", date(2026, 10, 30))
-    assert scheduled_target(datetime(2026, 10, 31, 0, 30, tzinfo=kst), cron) == ("close", date(2026, 10, 30))
-    assert scheduled_target(datetime(2026, 11, 2, 16, 0, tzinfo=kst), cron) == ("close", date(2026, 11, 2))
-    with pytest.raises(ValueError, match="unrecognized"):
-        scheduled_target(datetime(2026, 10, 31, 10, 47, tzinfo=kst), "17 16 * * 1-5")
+@pytest.mark.parametrize("workflow,minute", [("valuation.yml", 7), ("valuation-recovery.yml", 27)])
+def test_workflow_cron_matches_its_kst_start(workflow, minute):
+    from pathlib import Path
+    from re import findall
+
+    workflow_dir = Path(__file__).resolve().parents[2] / ".github" / "workflows"
+    cron = f"{minute} 7 * * 1-5"
+    assert findall(r"cron: '([^']+)'", (workflow_dir / workflow).read_text(encoding="utf-8")) == [cron]
+    utc_trigger = datetime(2026, 11, 2, 7, minute, tzinfo=ZoneInfo("UTC"))
+    assert utc_trigger.astimezone(ZoneInfo("Asia/Seoul")).time() == SCHEDULES[cron]
 
 
 def test_schedule_parser_keeps_resolved_close_with_empty_env(monkeypatch):
@@ -181,10 +176,10 @@ def test_schedule_parser_keeps_resolved_close_with_empty_env(monkeypatch):
     class FrozenDateTime(datetime):
         @classmethod
         def now(cls, tz=None):
-            return cls(2026, 10, 30, 16, 5, tzinfo=tz)
+            return cls(2026, 10, 30, 16, 7, tzinfo=tz)
     monkeypatch.setattr(run, "datetime", FrozenDateTime)
     monkeypatch.setenv("GITHUB_EVENT_NAME", "schedule")
-    monkeypatch.setenv("SCHEDULE_CRON", "0 7 * * 1-5")
+    monkeypatch.setenv("SCHEDULE_CRON", "7 7 * * 1-5")
     monkeypatch.setenv("SLOT", "")
     monkeypatch.setenv("TRADE_DATE", "")
     args = run.argument_parser().parse_args([])
@@ -398,6 +393,11 @@ def test_close_delivery_uses_separate_key_and_blocks_retry(monkeypatch, tmp_path
     args = ["--trade-date", "2026-10-29", "--output-dir", str(tmp_path)]
     assert run.main(args) == 0
     assert values["20261029_close"]["status"] == "sent"
+    first_log = json.loads((tmp_path / "run.json").read_text(encoding="utf-8"))
+    assert first_log["archive_ready"] is True
+    assert first_log["prices_verified_at"] <= first_log["consensus_collected_at"] <= first_log["checked_at"]
+    assert first_log["checked_at"] <= first_log["send_started_at"] <= first_log["sent_at"]
+    assert not first_log["delivery_deadline_met"]
     _, rows = records(TEMPLATE)
     quotes = FakeMarket().collect_verified_close(rows, date(2026, 10, 29))
     market_calls.pop()  # verification fixture is not a production collection
@@ -546,20 +546,27 @@ def test_kis_session_error_is_retried_only_twice():
     assert len(calls) == 3 and sleeps == [1, 2]
 
 
-def test_stale_schedule_skips_before_market_or_ledger(monkeypatch, tmp_path):
+@pytest.mark.parametrize("day,hour,minute,cron,trade_date", [
+    (30, 16, 7, "7 7 * * 1-5", "2026-10-29"),
+    (30, 4, 15, "7 7 * * 1-5", ""),
+    (30, 16, 26, "27 7 * * 1-5", ""),
+    (30, 16, 37, "17,37 7 * * 1-5", ""),
+    (31, 16, 27, "27 7 * * 1-5", ""),
+])
+def test_stale_schedule_skips_before_market_or_ledger(monkeypatch, tmp_path, day, hour, minute, cron, trade_date):
     import valuation.run as run
     class FrozenDateTime(datetime):
         @classmethod
-        def now(cls, tz=None): return cls(2026, 10, 30, 16, 5, tzinfo=tz)
+        def now(cls, tz=None): return cls(2026, 10, day, hour, minute, tzinfo=tz)
     monkeypatch.setattr(run, 'datetime', FrozenDateTime)
     monkeypatch.setenv('GITHUB_EVENT_NAME', 'schedule')
-    monkeypatch.setenv('SCHEDULE_CRON', '0 7 * * 1-5')
-    monkeypatch.setenv('TRADE_DATE', '2026-10-29')
+    monkeypatch.setenv('SCHEDULE_CRON', cron)
+    monkeypatch.setenv('TRADE_DATE', trade_date)
     monkeypatch.setenv('DRY_RUN', 'false')
     monkeypatch.setattr(run, 'MarketData', lambda: pytest.fail('no market access'))
     monkeypatch.setattr(run, 'Ledger', lambda: pytest.fail('no ledger access'))
     assert run.main(['--output-dir', str(tmp_path)]) == 0
-    assert json.loads((tmp_path/'run.json').read_text())['status'] == 'stale_schedule_skipped'
+    assert json.loads((tmp_path / "run.json").read_text(encoding="utf-8"))["status"] == "stale_schedule_skipped"
 
 
 def test_live_delivery_requires_explicit_historical_date_and_close_time(monkeypatch):
@@ -609,62 +616,29 @@ def test_empty_krx_on_open_day_fails_without_second_price_collection(monkeypatch
     assert price_calls == [date(2026, 10, 30)]
     assert 'empty or not yet published' in json.loads((tmp_path / 'run.json').read_text())['error']
 
-@pytest.mark.parametrize("hour,minute", [(16,17),(16,37),(18,10)])
-def test_recovery_schedule_uses_same_close(hour, minute):
-    from zoneinfo import ZoneInfo
-    assert scheduled_target(datetime(2026,11,3,hour,minute,tzinfo=ZoneInfo("Asia/Seoul")),
-                            "17,37 7 * * 1-5") == ("close", date(2026,11,3))
-
-
-def test_recovery_skips_sent_day_before_market_access(monkeypatch, tmp_path):
+@pytest.mark.parametrize("hour,minute", [(16, 27), (18, 10)])
+def test_recovery_skips_sent_day_before_market_access(monkeypatch, tmp_path, hour, minute):
     import valuation.run as run
     class FrozenDateTime(datetime):
         @classmethod
         def now(cls, tz=None):
-            return cls(2026,11,3,16,37,tzinfo=tz)
+            return cls(2026, 11, 3, hour, minute, tzinfo=tz)
     class SentLedger:
         def read(self,key):
             assert key == "20261103_close"
-            return {"status":"sent"}, "sha"
+            return {"status": "sent", "sent_at": "2026-11-03T16:13:00+09:00"}, "sha"
     monkeypatch.setattr(run,"datetime",FrozenDateTime)
     monkeypatch.setattr(run,"Ledger",SentLedger)
     monkeypatch.setattr(run,"MarketData",lambda: pytest.fail("No repeat market access"))
     monkeypatch.setenv("GITHUB_EVENT_NAME","schedule")
-    monkeypatch.setenv("SCHEDULE_CRON","17,37 7 * * 1-5")
+    monkeypatch.setenv("SCHEDULE_CRON","27 7 * * 1-5")
     monkeypatch.setenv("TRADE_DATE","")
     monkeypatch.setenv("DRY_RUN","false")
     monkeypatch.setenv("RESEND","false")
     monkeypatch.setenv("TEST_SEND","false")
     assert run.main(["--output-dir",str(tmp_path)]) == 0
-    assert json.loads((tmp_path/"run.json").read_text())["status"] == "duplicate_blocked"
-
-def test_early_runner_waits_without_api_and_pins_date(monkeypatch):
-    import valuation.run as run
-    from datetime import timedelta
-    from zoneinfo import ZoneInfo
-    current = [datetime(2026,11,5,11,17,tzinfo=ZoneInfo("Asia/Seoul"))]
-    class Clock(datetime):
-        @classmethod
-        def now(cls,tz=None): return current[0]
-    sleeps=[]
-    def sleep(seconds):
-        sleeps.append(seconds)
-        current[0] += timedelta(seconds=seconds)
-    monkeypatch.setattr(run,"datetime",Clock)
-    monkeypatch.setattr(run.time,"sleep",sleep)
-    monkeypatch.setenv("GITHUB_EVENT_NAME","schedule")
-    monkeypatch.setenv("SCHEDULE_CRON",run.EARLY_CRON)
-    monkeypatch.setenv("TRADE_DATE","")
-    monkeypatch.setattr(run,"MarketData",lambda: pytest.fail("No API while waiting"))
-    run.wait_for_close()
-    assert current[0].hour == 16 and current[0].minute == 0
-    assert max(sleeps) <= 60
-    assert run.os.environ["TRADE_DATE"] == "2026-11-05"
-    assert run.scheduled_target(current[0],run.EARLY_CRON) == ("close",date(2026,11,5))
-
-
-def test_manual_run_never_waits(monkeypatch):
-    import valuation.run as run
-    monkeypatch.setenv("GITHUB_EVENT_NAME","workflow_dispatch")
-    monkeypatch.setattr(run.time,"sleep",lambda _: pytest.fail("manual run must not wait"))
-    run.wait_for_close()
+    log = json.loads((tmp_path / "run.json").read_text())
+    assert log["status"] == "duplicate_blocked"
+    assert log["scheduled_for_kst"] == "2026-11-03T16:27:00+09:00"
+    assert log["schedule_delay_seconds"] == (hour * 60 + minute - (16 * 60 + 27)) * 60
+    assert log["prior_sent_at"] == "2026-11-03T16:13:00+09:00"

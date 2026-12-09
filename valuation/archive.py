@@ -13,6 +13,8 @@ from zipfile import is_zipfile
 
 import requests
 
+from .api import KST
+
 
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 DRIVE = "https://www.googleapis.com/drive/v3"
@@ -160,12 +162,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--file", type=Path, help="Retry archive using an already verified Telegram workbook")
     args = parser.parse_args()
+    folder = Path(os.getenv("OUTPUT_DIR", "valuation-output"))
+    audit = {}
+
+    def finish(status, code):
+        if args.file is None:
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "archive.json").write_text(
+                json.dumps({"status": status, **audit}, indent=2), encoding="utf-8"
+            )
+        return code
+
     try:
-        report = args.file or report_from_run(Path(os.getenv("OUTPUT_DIR", "valuation-output")),
-                                              os.getenv("RUNNER_TEMP"))
+        report = args.file or report_from_run(folder, os.getenv("RUNNER_TEMP"))
         if report is None:
             print("Archive skipped: no verified production report in this run")
-            return 0
+            return finish("skipped_no_report", 0)
         name = REPORT_NAME.fullmatch(report.name)
         if not name or not is_zipfile(report) or report.stat().st_size > MAX_UPLOAD:
             raise ArchiveError("archive needs a valuation_YYYYMMDD_close.xlsx workbook no larger than 5 MiB")
@@ -173,26 +185,34 @@ def main():
         data = report.read_bytes()
     except (ArchiveError, OSError, ValueError, KeyError) as exc:
         print(f"Archive input failed ({type(exc).__name__})")
-        return 1
+        return finish("invalid_report", 1)
 
     failures = 0
+    audit["file"] = report.name
     drive_url = None
     with requests.Session() as session:
-        for label, upload in (
-            ("Google Drive", lambda: archive_drive(session, report, data, os.environ["VALUATION_GOOGLE_OAUTH"])),
-            ("Notion", lambda: archive_notion(session, report, data, day, os.environ["VALUATION_NOTION_TOKEN"],
-                                               os.environ["VALUATION_NOTION_DATA_SOURCE_ID"], drive_url)),
+        for destination, label, upload in (
+            ("drive", "Google Drive",
+             lambda: archive_drive(session, report, data, os.environ["VALUATION_GOOGLE_OAUTH"])),
+            ("notion", "Notion",
+             lambda: archive_notion(session, report, data, day, os.environ["VALUATION_NOTION_TOKEN"],
+                                    os.environ["VALUATION_NOTION_DATA_SOURCE_ID"], drive_url)),
         ):
+            status = "saved"
             try:
                 result = upload()
-                if label == "Google Drive":
+                if destination == "drive":
                     drive_url = result
                 print(f"{label}: archive verified")
             except (ArchiveError, ValueError, KeyError, TypeError) as exc:
+                status = "failed"
                 failures += 1
                 reason = str(exc) if isinstance(exc, ArchiveError) else type(exc).__name__
                 print(f"::error::{label} archive failed ({reason})")
-    return int(failures > 0)
+            audit[destination] = {"status": status,
+                                  "finished_at": datetime.now(KST).isoformat(timespec="seconds")}
+            finish("in_progress", 0)
+    return finish("failed" if failures else "saved", int(failures > 0))
 
 
 if __name__ == "__main__":
