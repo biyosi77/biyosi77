@@ -5,8 +5,7 @@ import argparse
 import json
 import os
 import sys
-import time
-from datetime import date, datetime, time as clock_time, timedelta
+from datetime import date, datetime, time as clock_time
 from pathlib import Path
 
 from openpyxl import load_workbook
@@ -19,64 +18,17 @@ from .consensus import fetch_consensus
 from .consensus_trend import period_parameter, selected_codes
 
 TEMPLATE = Path(__file__).parent / "template" / "valuation_universe_149.xlsx"
-CLOSE_CRON = "0 7 * * 1-5"
-EARLY_CRON = "17 2,3 * * 1-5"
+SCHEDULES = {"7 7 * * 1-5": clock_time(16, 7), "27 7 * * 1-5": clock_time(16, 27)}
 
 
 def flag(value):
     return str(value).lower() in ("true", "1", "yes")
 
 
-def latest_scheduled_day(now, slot):
-    """Resolve the same trading calendar day's close after the 16:00 run."""
-    if slot != "close":
-        raise ValueError("only close has a scheduled target")
-    trigger = clock_time(16, 0)
-    candidate = now.date()
-    if now.time() < trigger:
-        candidate -= timedelta(days=1)
-    while candidate.weekday() >= 5:
-        candidate -= timedelta(days=1)
-    return candidate
-
-
-def scheduled_target(now, cron):
-    if cron == EARLY_CRON:
-        return "close", now.date()
-    if cron in (CLOSE_CRON, "17,37 7 * * 1-5"):
-        return "close", latest_scheduled_day(now, "close")
-    raise ValueError("unrecognized valuation schedule")
-
-
-
-def wait_for_close():
-    """An already running runner waits locally, without market/API polling."""
-    if os.getenv("GITHUB_EVENT_NAME") != "schedule" or os.getenv("SCHEDULE_CRON") != EARLY_CRON:
-        return
-    started = datetime.now(KST)
-    day = started.date()
-    if day.weekday() >= 5:
-        raise ValueError("early schedule arrived on a weekend")
-    target = datetime.combine(day, clock_time(16, 0), tzinfo=KST)
-    seconds = max(0, (target - started).total_seconds())
-    if seconds > 5 * 60 * 60:
-        raise ValueError("early schedule outside supported waiting window")
-    os.environ["TRADE_DATE"] = day.isoformat()
-    print(f"Runner ready for {day} close; waiting until {target.isoformat()}", flush=True)
-    while datetime.now(KST) < target:
-        remaining = (target - datetime.now(KST)).total_seconds()
-        time.sleep(max(0, min(60, remaining)))
-    if datetime.now(KST).date() != day:
-        raise ValueError("waiting runner crossed the target trading date")
-
-
 def argument_parser():
     parser = argparse.ArgumentParser()
-    now = datetime.now(KST)
-    if os.getenv("GITHUB_EVENT_NAME") == "schedule":
-        slot, default_day = scheduled_target(now, os.getenv("SCHEDULE_CRON", ""))
-    else:
-        slot, default_day = os.getenv("SLOT", ""), now.date()
+    default_day = datetime.now(KST).date()
+    slot = "close" if os.getenv("GITHUB_EVENT_NAME") == "schedule" else os.getenv("SLOT", "")
     parser.add_argument("--trade-date", default=os.getenv("TRADE_DATE") or default_day.isoformat())
     parser.add_argument("--slot", choices=("close",), default=slot or "close")
     parser.add_argument("--dry-run", action="store_true", default=flag(os.getenv("DRY_RUN", "false")))
@@ -172,15 +124,20 @@ def verify_send_day(day, *, allow_historical=False):
 def main(argv=None):
     args = argument_parser().parse_args(argv)
     folder = Path(args.output_dir)
-    schedule_cron = os.getenv("SCHEDULE_CRON", "") if os.getenv("GITHUB_EVENT_NAME") == "schedule" else ""
+    scheduled = os.getenv("GITHUB_EVENT_NAME") == "schedule"
+    schedule_cron = os.getenv("SCHEDULE_CRON", "")
     log = {"trade_date": args.trade_date, "slot": args.slot,
            "dry_run": args.dry_run, "test_send": args.test_send,
            "fixture": args.fixture_template_prices,
            "started_at": datetime.now(KST).isoformat(timespec="seconds")}
-    if schedule_cron:
+    runner_started = os.getenv("VALUATION_RUNNER_STARTED_AT")
+    if runner_started:
+        log["runner_started_at"] = runner_started
+    if scheduled:
         log["schedule_cron"] = schedule_cron
     claimed = False
     ledger = None
+    stage = "preflight"
     try:
         if args.slot != "close":
             raise ValueError("only the KRX regular-session close slot is allowed")
@@ -190,16 +147,20 @@ def main(argv=None):
             raise ValueError("resend requires an explicit manual send run")
         day = date.fromisoformat(args.trade_date)
         now = datetime.now(KST)
-        log["delivery_deadline_kst"] = datetime.combine(day, clock_time(17), tzinfo=KST).isoformat()
-        if schedule_cron:
-            expected = datetime.combine(day, clock_time(16, 0), tzinfo=KST)
-            log["schedule_delay_seconds"] = max(0, int((now - expected).total_seconds()))
-        if schedule_cron and day != scheduled_target(now, schedule_cron)[1]:
-            log["status"] = "stale_schedule_skipped"
-            write_log(folder, "run.json", log)
-            print(json.dumps(log, ensure_ascii=False))
-            return 0
-        allow_historical = bool(schedule_cron) or (
+        deadline = datetime.combine(day, clock_time(17), tzinfo=KST)
+        log["delivery_deadline_kst"] = deadline.isoformat()
+        if scheduled:
+            trigger = SCHEDULES.get(schedule_cron)
+            if trigger is None or day != now.date() or day.weekday() >= 5 or now.time() < trigger:
+                log.update({"status": "stale_schedule_skipped",
+                            "skip_reason": "현재 거래일의 유효한 종가 예약 시간대 밖"})
+                write_log(folder, "run.json", log)
+                print(json.dumps(log, ensure_ascii=False))
+                return 0
+            expected = datetime.combine(day, trigger, tzinfo=KST)
+            log["scheduled_for_kst"] = expected.isoformat()
+            log["schedule_delay_seconds"] = int((now - expected).total_seconds())
+        allow_historical = scheduled or (
             os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch"
             and bool(os.getenv("TRADE_DATE", "").strip()))
         if not args.dry_run:
@@ -212,7 +173,10 @@ def main(argv=None):
             ledger = Ledger()
             previous, _ = ledger.read(key)
             if previous:
+                if previous.get("sent_at"):
+                    log["prior_sent_at"] = previous["sent_at"]
                 raise DuplicateDelivery(previous["status"])
+        stage = "market_data"
         template, rows = records(TEMPLATE)
         if args.fixture_template_prices:
             quotes = fixture_quotes(template, rows)
@@ -244,6 +208,7 @@ def main(argv=None):
                 print("KRX market closed; skipped")
                 return 0
             verify_close_quotes(quotes, rows, day)
+            log["prices_verified_at"] = datetime.now(KST).isoformat(timespec="seconds")
             log["price_verification"] = {"trade_date": day.isoformat(),
                                          "basis": "15:30 KST 정규장 종가",
                                          "verified_stocks": sum(q.price is not None and q.shares is not None
@@ -262,10 +227,13 @@ def main(argv=None):
             summary = build(TEMPLATE, out, day, args.slot, quotes, test=True)
         else:
             previous_day, previous = prior_close(market, rows, day)
+            stage = "consensus"
             if trend_codes:
                 consensus = fetch_consensus(rows, day, trend_codes=trend_codes, trend_period=trend_period)
             else:
                 consensus = fetch_consensus(rows, day)
+            log["consensus_collected_at"] = datetime.now(KST).isoformat(timespec="seconds")
+            stage = "workbook"
             baseline = folder / ".verified-close-baseline.xlsx"
             try:
                 build(TEMPLATE, baseline, day, args.slot, quotes)
@@ -275,17 +243,19 @@ def main(argv=None):
                                    consensus, include_trends=False)
             finally:
                 baseline.unlink(missing_ok=True)
+        stage = "workbook"
+        if not args.dry_run:
+            verify_close_quotes(quotes, rows, day)
+            verify_close_file(out, rows, quotes, day)
         log.update({"status": "validated", "file": out.name, **summary,
                     "checked_at": datetime.now(KST).isoformat(timespec="seconds")})
+        if not args.dry_run and not args.test_send:
+            log["archive_ready"] = True
         write_log(folder, "run.json", log)
         if args.dry_run:
             print(json.dumps(log, ensure_ascii=False))
             return 0
-        verify_close_quotes(quotes, rows, day)
-        verify_close_file(out, rows, quotes, day)
-        if not args.test_send:
-            log["archive_ready"] = True
-            write_log(folder, "run.json", log)
+        stage = "telegram"
         verify_send_day(day, allow_historical=allow_historical)
         telegram = Telegram(private=True)
         telegram.check_permission()
@@ -293,14 +263,18 @@ def main(argv=None):
         claim = ledger.claim(key, force=args.resend)
         claimed = True
         verify_send_day(day, allow_historical=allow_historical)
+        send_started = datetime.now(KST)
+        log["send_started_at"] = send_started.isoformat(timespec="seconds")
         message_id = telegram.send_document(out, caption(
             day, args.slot, summary, args.test_send,
-            delayed=datetime.now(KST).time() > clock_time(17, 0)))
-        ledger.complete(key, claim, message_id)
+            delayed=send_started > deadline))
         sent_at = datetime.now(KST)
-        log.update({"status": "sent", "telegram_message_id": message_id,
+        log.update({"telegram_message_id": message_id,
                     "sent_at": sent_at.isoformat(timespec="seconds"),
-                    "delivery_deadline_met": sent_at <= datetime.combine(day, clock_time(17), tzinfo=KST)})
+                    "delivery_deadline_met": sent_at <= deadline})
+        stage = "delivery_ledger"
+        ledger.complete(key, claim, message_id)
+        log["status"] = "sent"
         write_log(folder, "run.json", log)
         print(json.dumps(log, ensure_ascii=False))
         return 0
@@ -312,7 +286,7 @@ def main(argv=None):
     except (ValueError, DataError, DeliveryError, OSError) as exc:
         # Error classes/messages are intentionally narrow. Do not log request URLs or tokens.
         reason = str(exc)
-        log.update({"status": "failed", "error": reason})
+        log.update({"status": "failed", "failure_stage": stage, "error": reason})
         write_log(folder, "run.json", log)
         if not args.dry_run and not args.fixture_template_prices:
             try:
@@ -326,5 +300,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    wait_for_close()
     raise SystemExit(main())

@@ -5,7 +5,9 @@ from unittest.mock import Mock
 
 import pytest
 
+from valuation import archive
 from valuation.archive import ArchiveError, archive_drive, archive_notion, report_from_run, request
+from valuation.job_summary import render
 
 
 REPORT = Path("valuation_20261208_close.xlsx")
@@ -95,3 +97,38 @@ def test_request_errors_never_print_provider_payload():
     with pytest.raises(ArchiveError, match="Drive lookup: HTTP 403") as failure:
         request(session, "GET", "https://example.com", "Drive lookup")
     assert "credentials" not in str(failure.value)
+
+
+def test_archive_records_success_and_failure_separately(monkeypatch, tmp_path):
+    from openpyxl import Workbook
+
+    Workbook().save(tmp_path / REPORT)
+    (tmp_path / "run.json").write_text(json.dumps({"archive_ready": True, "file": REPORT.name}))
+    monkeypatch.setenv("OUTPUT_DIR", str(tmp_path))
+    for variable in ("VALUATION_GOOGLE_OAUTH", "VALUATION_NOTION_TOKEN", "VALUATION_NOTION_DATA_SOURCE_ID"):
+        monkeypatch.setenv(variable, "test")
+    monkeypatch.setattr("sys.argv", ["valuation.archive"])
+    monkeypatch.setattr(archive, "archive_drive", Mock(side_effect=ArchiveError("Drive unavailable")))
+    notion = Mock()
+    monkeypatch.setattr(archive, "archive_notion", notion)
+    assert archive.main() == 1
+    assert notion.call_args.args[-1] is None
+    result = json.loads((tmp_path / "archive.json").read_text(encoding="utf-8"))
+    assert result["status"] == "failed"
+    assert result["drive"]["status"] == "failed" and result["drive"]["finished_at"]
+    assert result["notion"]["status"] == "saved" and result["notion"]["finished_at"]
+
+
+def test_summary_distinguishes_delivery_and_archive_results():
+    summary = render(
+        {"status": "sent", "trade_date": "2026-12-08", "delivery_deadline_met": False,
+         "sent_at": "2026-12-08T17:02:01+09:00", "checked_at": "2026-12-08T17:01:00+09:00"},
+        {"status": "failed", "drive": {"status": "saved", "finished_at": "2026-12-08T17:02:03+09:00"},
+         "notion": {"status": "failed", "finished_at": "2026-12-08T17:02:06+09:00"}},
+    )
+    assert "| 엑셀 검증 | 2026-12-08 17:01:00 |" in summary
+    assert "| 텔레그램 전송 확인 | 2026-12-08 17:02:01 · 17시 이후 |" in summary
+    assert "| Google Drive 보관 | 완료" in summary
+    assert "| Notion 보관 | 실패" in summary
+    assert "사전 테스트에서 중단" in render({}, {}, tests_outcome="failure")
+    assert "건너뜀 · 이미 전송 완료" in render({"status": "duplicate_blocked", "ledger_status": "sent"}, {})

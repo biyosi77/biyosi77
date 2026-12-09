@@ -3,10 +3,8 @@ name: KRX 2027 valuation
 on:
   schedule:
     # Same-day regular-session close; verify exact KIS KRX(J) 15:30 minute bars.
-    # Explicit UTC: 07:00 UTC = 16:00 Asia/Seoul, Monday-Friday.
-    - cron: '0 7 * * 1-5'
-    # Start runners early at 11:17/12:17 KST and wait locally for the same close.
-    - cron: '17 2,3 * * 1-5'
+    # Explicit UTC: 07:07 UTC = 16:07 Asia/Seoul, Monday-Friday.
+    - cron: '7 7 * * 1-5'
   workflow_call:
   workflow_dispatch:
     inputs:
@@ -46,7 +44,7 @@ concurrency:
 jobs:
   valuation:
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ github.event.schedule == '17 2,3 * * 1-5' && 330 || 25 }}
+    timeout-minutes: 25
     env:
       TZ: Asia/Seoul
       TRADE_DATE: ${{ inputs.trade_date }}
@@ -64,6 +62,8 @@ jobs:
       TELEGRAM_OVERSEAS_CHAT_ID: ${{ secrets.TELEGRAM_OVERSEAS_CHAT_ID }}
       GITHUB_TOKEN: ${{ github.token }}
     steps:
+      - name: Record runner start
+        run: echo "VALUATION_RUNNER_STARTED_AT=$(date --iso-8601=seconds)" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
@@ -73,17 +73,27 @@ jobs:
       - name: Install valuation dependencies
         run: pip install -r valuation/requirements.txt
       - name: Core tests
+        id: tests
         if: github.event_name == 'workflow_dispatch'
         run: python -m pytest valuation/tests -q
       - name: Build, validate, and optionally send
+        id: report
         run: python -m valuation.run
       - name: Archive the validated report in Drive and Notion
+        id: archive
         if: ${{ !cancelled() && vars.VALUATION_ARCHIVE_ENABLED == 'true' }}
         env:
           VALUATION_GOOGLE_OAUTH: ${{ secrets.VALUATION_GOOGLE_OAUTH }}
           VALUATION_NOTION_TOKEN: ${{ secrets.VALUATION_NOTION_TOKEN }}
           VALUATION_NOTION_DATA_SOURCE_ID: ${{ secrets.VALUATION_NOTION_DATA_SOURCE_ID }}
         run: python -m valuation.archive
+      - name: Summarize valuation delivery
+        if: always()
+        env:
+          VALUATION_TEST_OUTCOME: ${{ steps.tests.outcome }}
+          VALUATION_REPORT_OUTCOME: ${{ steps.report.outcome }}
+          VALUATION_ARCHIVE_OUTCOME: ${{ steps.archive.outcome }}
+        run: python -m valuation.job_summary
       - name: Preserve report and sanitized log
         if: always()
         uses: actions/upload-artifact@v4
