@@ -5,7 +5,7 @@ import argparse
 import json
 import os
 import sys
-from datetime import date, datetime, time as clock_time
+from datetime import date, datetime, time as clock_time, timedelta
 from pathlib import Path
 
 from openpyxl import load_workbook
@@ -18,11 +18,32 @@ from .consensus import fetch_consensus
 from .consensus_trend import period_parameter, selected_codes
 
 TEMPLATE = Path(__file__).parent / "template" / "valuation_universe_149.xlsx"
-SCHEDULES = {"7 7 * * 1-5": clock_time(16, 7), "27 7 * * 1-5": clock_time(16, 27)}
+PREVIOUS_CLOSE_CRON = "37 23 * * 1-5"
+SCHEDULES = {
+    "7 7 * * 1-5": clock_time(16, 7),
+    "27 7 * * 1-5": clock_time(16, 27),
+    PREVIOUS_CLOSE_CRON: clock_time(8, 37),
+}
+HISTORICAL_KRX_FROM = clock_time(8)
 
 
 def flag(value):
     return str(value).lower() in ("true", "1", "yes")
+
+
+def scheduled_close(now, cron):
+    trigger = SCHEDULES.get(cron)
+    if trigger is None:
+        return None
+    scheduled_at = datetime.combine(now.date(), trigger, tzinfo=KST)
+    if now < scheduled_at or (cron != PREVIOUS_CLOSE_CRON and now.weekday() >= 5):
+        scheduled_at -= timedelta(days=1)
+    day = scheduled_at.date()
+    if cron == PREVIOUS_CLOSE_CRON:
+        day -= timedelta(days=1)
+    if day.weekday() >= 5 or (now.date() - day).days > 1:
+        return None
+    return day, scheduled_at
 
 
 def argument_parser():
@@ -147,19 +168,27 @@ def main(argv=None):
             raise ValueError("resend requires an explicit manual send run")
         day = date.fromisoformat(args.trade_date)
         now = datetime.now(KST)
-        deadline = datetime.combine(day, clock_time(17), tzinfo=KST)
-        log["delivery_deadline_kst"] = deadline.isoformat()
         if scheduled:
-            trigger = SCHEDULES.get(schedule_cron)
-            if trigger is None or day != now.date() or day.weekday() >= 5 or now.time() < trigger:
+            target = scheduled_close(now, schedule_cron)
+            if target is None or day != now.date():
                 log.update({"status": "stale_schedule_skipped",
-                            "skip_reason": "현재 거래일의 유효한 종가 예약 시간대 밖"})
+                            "skip_reason": "유효한 당일 또는 전일 종가 예약 없음"})
                 write_log(folder, "run.json", log)
                 print(json.dumps(log, ensure_ascii=False))
                 return 0
-            expected = datetime.combine(day, trigger, tzinfo=KST)
-            log["scheduled_for_kst"] = expected.isoformat()
-            log["schedule_delay_seconds"] = int((now - expected).total_seconds())
+            day, expected = target
+            previous_close = day < now.date()
+            log.update({"trade_date": day.isoformat(), "scheduled_for_kst": expected.isoformat(),
+                        "schedule_delay_seconds": int((now - expected).total_seconds()),
+                        "previous_close_recovery": previous_close})
+            if previous_close and now.time() < HISTORICAL_KRX_FROM:
+                log.update({"status": "recovery_waiting_for_krx",
+                            "skip_reason": "KRX 전일 자료 조회 시간 전. 08:37 복구 예약에서 확인"})
+                write_log(folder, "run.json", log)
+                print(json.dumps(log, ensure_ascii=False))
+                return 0
+        deadline = datetime.combine(day, clock_time(17), tzinfo=KST)
+        log["delivery_deadline_kst"] = deadline.isoformat()
         allow_historical = scheduled or (
             os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch"
             and bool(os.getenv("TRADE_DATE", "").strip()))
@@ -292,7 +321,7 @@ def main(argv=None):
             try:
                 telegram = Telegram(private=True)
                 telegram.check_permission()
-                telegram.send_failure(args.trade_date, args.slot, reason, uncertain=claimed)
+                telegram.send_failure(log["trade_date"], args.slot, reason, uncertain=claimed)
             except DeliveryError:
                 pass
         print(json.dumps(log, ensure_ascii=False), file=sys.stderr)

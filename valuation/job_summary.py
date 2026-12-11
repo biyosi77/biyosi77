@@ -11,7 +11,8 @@ RUN_STATUS = {
     "sent": "텔레그램 전송 완료",
     "failed": "실패",
     "market_closed": "건너뜀 · 휴장",
-    "stale_schedule_skipped": "건너뜀 · 당일 종가 실행 시간대 밖",
+    "stale_schedule_skipped": "건너뜀 · 유효한 당일 또는 전일 종가 예약 없음",
+    "recovery_waiting_for_krx": "보류 · 전일 KRX 자료는 08:37 복구 예약에서 확인",
 }
 LEDGER_STATUS = {
     "sent": "건너뜀 · 이미 전송 완료",
@@ -51,6 +52,8 @@ def render(run, archive, *, tests_outcome="", report_outcome="", archive_outcome
         result = RUN_STATUS.get(status, "보고서 실행 결과 없음")
     if run.get("failure_stage") in FAILED_STAGE:
         result += f" · {FAILED_STAGE[run['failure_stage']]}"
+    if run.get("previous_close_recovery"):
+        result += " · 전일 종가 복구"
 
     sent_at = run.get("sent_at")
     confirmed = stamp(sent_at)
