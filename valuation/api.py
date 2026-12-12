@@ -5,7 +5,7 @@ import os
 import re
 import time
 from dataclasses import dataclass
-from datetime import date, datetime, time as clock_time
+from datetime import date, datetime, time as clock_time, timedelta
 from zoneinfo import ZoneInfo
 
 import requests
@@ -13,6 +13,7 @@ import requests
 KST = ZoneInfo("Asia/Seoul")
 KIS = "https://openapi.koreainvestment.com:9443"
 KRX = "https://data-dbg.krx.co.kr/svc/apis/sto"
+KIS_CLOSE_RETRY_UNTIL = clock_time(20, 45)
 
 
 class DataError(RuntimeError):
@@ -314,14 +315,15 @@ class MarketData:
         ordered = list(codes)
         if not ordered:
             raise DataError("empty stock universe")
-        deadline = clock_time(16, 45)
+        deadline = datetime.combine(day, KIS_CLOSE_RETRY_UNTIL, tzinfo=KST)
         first_code = ordered[0]
-        for attempt in range(13):
+        for attempt in range(3):
             first = self.kis_regular_close_snapshot(first_code, day)
             if first.price and first.shares:
                 break
-            if now().time() >= deadline or attempt == 12:
-                raise DataError("KIS same-day KRX close not confirmed by 16:45 KST")
+            checked = now()
+            if checked.date() != day or checked + timedelta(minutes=5) > deadline or attempt == 2:
+                raise DataError("KIS same-day KRX 15:30 close was not confirmed after bounded checks")
             self.sleep(300)
         quotes = {first_code: first}
         for code in ordered[1:]:
@@ -336,7 +338,8 @@ class MarketData:
                                      "KIS 종가/주식 수 조회 실패", day.isoformat())
         missing = [code for code, quote in quotes.items()
                    if quote.price is None or quote.shares is None]
-        if missing and now().time() < deadline:
+        checked = now()
+        if missing and checked.date() == day and checked + timedelta(seconds=20) <= deadline:
             self.sleep(20)
             for code in missing:
                 self.sleep(0.2)

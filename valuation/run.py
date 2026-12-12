@@ -19,12 +19,13 @@ from .consensus_trend import period_parameter, selected_codes
 
 TEMPLATE = Path(__file__).parent / "template" / "valuation_universe_149.xlsx"
 PREVIOUS_CLOSE_CRON = "37 23 * * 1-5"
+SAME_DAY_RECOVERY_CRON = "30 11 * * 1-5"
 SCHEDULES = {
-    "7 7 * * 1-5": clock_time(16, 7),
-    "27 7 * * 1-5": clock_time(16, 27),
+    SAME_DAY_RECOVERY_CRON: clock_time(20, 30),
     PREVIOUS_CLOSE_CRON: clock_time(8, 37),
 }
 HISTORICAL_KRX_FROM = clock_time(8)
+DELIVERY_DEADLINE = clock_time(21)
 
 
 def flag(value):
@@ -85,7 +86,7 @@ def caption(day, slot, summary, test=False, delayed=False):
     trend_status = f"\n컨센서스 시계열 확인: {trend['verified']}/{trend['selected']}종목" if trend else ""
     suffix = ("없음" if not missing else ", ".join(missing[:12]) +
               (f" 외 {len(missing)-12}종목" if len(missing) > 12 else ""))
-    return (f"{'[테스트] ' if test else ''}{'[17시 이후 지연] ' if delayed else ''}2027 밸류에이션 {day.isoformat()}\n"
+    return (f"{'[테스트] ' if test else ''}{'[지연 전송] ' if delayed else ''}2027 밸류에이션 {day.isoformat()}\n"
             f"가격 기준: {'11:30 KST 또는 그 이전 KRX 정규장 마지막 분봉(개별 실제시각은 원자료)' if slot == '1130' else '15:00 KST 또는 그 이전 KRX 정규장 마지막 분봉(개별 실제시각은 원자료)' if slot == '1500' else '15:30 KST KRX 정규장 종가'}\n"
             f"가격·주식수 확인: {summary['successful_prices']}/{summary['total_stocks']}종목\n"
             f"26~28E 확장 밸류에이션 · 27E PER/POR 미산출: {len(summary['uncomputed_per'])}/{len(summary['uncomputed_por'])}종목\n"
@@ -145,7 +146,9 @@ def verify_send_day(day, *, allow_historical=False):
 def main(argv=None):
     args = argument_parser().parse_args(argv)
     folder = Path(args.output_dir)
-    scheduled = os.getenv("GITHUB_EVENT_NAME") == "schedule"
+    event = os.getenv("GITHUB_EVENT_NAME")
+    scheduled = event == "schedule"
+    apps_script = event == "workflow_dispatch" and os.getenv("DISPATCH_SOURCE") == "apps_script"
     schedule_cron = os.getenv("SCHEDULE_CRON", "")
     log = {"trade_date": args.trade_date, "slot": args.slot,
            "dry_run": args.dry_run, "test_send": args.test_send,
@@ -156,6 +159,8 @@ def main(argv=None):
         log["runner_started_at"] = runner_started
     if scheduled:
         log["schedule_cron"] = schedule_cron
+    if apps_script:
+        log["dispatch_source"] = "apps_script"
     claimed = False
     ledger = None
     stage = "preflight"
@@ -164,8 +169,10 @@ def main(argv=None):
             raise ValueError("only the KRX regular-session close slot is allowed")
         if args.fixture_template_prices and not args.dry_run:
             raise ValueError("fixture prices are allowed only in dry-run")
-        if args.resend and (args.dry_run or os.getenv("GITHUB_EVENT_NAME") != "workflow_dispatch"):
+        if args.resend and (args.dry_run or event != "workflow_dispatch" or apps_script):
             raise ValueError("resend requires an explicit manual send run")
+        if apps_script and not os.getenv("TRADE_DATE", "").strip():
+            raise ValueError("Apps Script dispatch requires an explicit KST trade date")
         day = date.fromisoformat(args.trade_date)
         now = datetime.now(KST)
         if scheduled:
@@ -177,20 +184,27 @@ def main(argv=None):
                 print(json.dumps(log, ensure_ascii=False))
                 return 0
             day, expected = target
-            previous_close = day < now.date()
             log.update({"trade_date": day.isoformat(), "scheduled_for_kst": expected.isoformat(),
-                        "schedule_delay_seconds": int((now - expected).total_seconds()),
-                        "previous_close_recovery": previous_close})
+                        "schedule_delay_seconds": int((now - expected).total_seconds())})
+        if scheduled or apps_script:
+            previous_close = day < now.date()
+            log["previous_close_recovery"] = previous_close
+            if apps_script and (now.date() - day).days > 1:
+                log.update({"status": "stale_schedule_skipped",
+                            "skip_reason": "Apps Script가 지정한 거래일이 전일보다 이전"})
+                write_log(folder, "run.json", log)
+                print(json.dumps(log, ensure_ascii=False))
+                return 0
             if previous_close and now.time() < HISTORICAL_KRX_FROM:
                 log.update({"status": "recovery_waiting_for_krx",
                             "skip_reason": "KRX 전일 자료 조회 시간 전. 08:37 복구 예약에서 확인"})
                 write_log(folder, "run.json", log)
                 print(json.dumps(log, ensure_ascii=False))
                 return 0
-        deadline = datetime.combine(day, clock_time(17), tzinfo=KST)
+        deadline = datetime.combine(day, DELIVERY_DEADLINE, tzinfo=KST)
         log["delivery_deadline_kst"] = deadline.isoformat()
         allow_historical = scheduled or (
-            os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch"
+            event == "workflow_dispatch"
             and bool(os.getenv("TRADE_DATE", "").strip()))
         if not args.dry_run:
             verify_send_day(day, allow_historical=allow_historical)

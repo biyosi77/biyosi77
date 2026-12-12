@@ -10,7 +10,9 @@ from openpyxl import load_workbook
 
 from valuation.api import DataError, KIS, KRXCloseEmpty, MarketData, Quote, choose_minute, credential
 from valuation.delivery import DeliveryError, Ledger
-from valuation.run import PREVIOUS_CLOSE_CRON, SCHEDULES, caption, enforce_time, scheduled_close
+from valuation.run import (
+    PREVIOUS_CLOSE_CRON, SAME_DAY_RECOVERY_CRON, SCHEDULES, caption, enforce_time, scheduled_close,
+)
 from valuation.workbook import MAIN, RAW, build, records, yoy, yoy_formula
 
 
@@ -160,9 +162,9 @@ def test_reference_time_guard():
 
 
 @pytest.mark.parametrize("workflow,expected", [
-    ("valuation.yml", [("7 7 * * 1-5", "2026-10-30T16:07:00+09:00")]),
+    ("valuation.yml", []),
     ("valuation-recovery.yml", [
-        ("27 7 * * 1-5", "2026-10-30T16:27:00+09:00"),
+        (SAME_DAY_RECOVERY_CRON, "2026-10-30T20:30:00+09:00"),
         (PREVIOUS_CLOSE_CRON, "2026-10-31T08:37:00+09:00"),
     ]),
 ])
@@ -190,7 +192,7 @@ def test_schedule_parser_keeps_resolved_close_with_empty_env(monkeypatch):
             return cls(2026, 10, 30, 16, 7, tzinfo=tz)
     monkeypatch.setattr(run, "datetime", FrozenDateTime)
     monkeypatch.setenv("GITHUB_EVENT_NAME", "schedule")
-    monkeypatch.setenv("SCHEDULE_CRON", "7 7 * * 1-5")
+    monkeypatch.setenv("SCHEDULE_CRON", SAME_DAY_RECOVERY_CRON)
     monkeypatch.setenv("SLOT", "")
     monkeypatch.setenv("TRADE_DATE", "")
     args = run.argument_parser().parse_args([])
@@ -349,16 +351,19 @@ def test_delivery_claim_blocks_rerun_and_marks_after_success():
     assert ledger.value["status"] == "sending"
 
 
-@pytest.mark.parametrize("event,trend_selection", [
-    ("workflow_dispatch", ""), ("workflow_dispatch", "all"), ("schedule", "all"),
+@pytest.mark.parametrize("event,trend_selection,dispatch_source", [
+    ("workflow_dispatch", "", "manual"), ("workflow_dispatch", "all", "manual"),
+    ("workflow_dispatch", "all", "apps_script"), ("schedule", "all", ""),
 ])
-def test_close_delivery_uses_separate_key_and_blocks_retry(monkeypatch, tmp_path, event, trend_selection):
+def test_close_delivery_uses_separate_key_and_blocks_retry(
+        monkeypatch, tmp_path, event, trend_selection, dispatch_source):
     import valuation.run as run
     from datetime import timedelta
+    is_recovery = event == "schedule" or dispatch_source == "apps_script"
     monkeypatch.setattr(run, "prior_close", lambda market, rows, day:
         (day - timedelta(days=1), market.collect_verified_close(rows, day - timedelta(days=1))))
     def fetch_consensus(rows, day, *, trend_codes=(), trend_period=None):
-        assert tuple(trend_codes) == (tuple(rows) if event == "workflow_dispatch" and trend_selection else ())
+        assert tuple(trend_codes) == (tuple(rows) if not is_recovery and trend_selection else ())
         assert trend_period is None
         return {code: {"years": {}} for code in rows}
 
@@ -373,7 +378,7 @@ def test_close_delivery_uses_separate_key_and_blocks_retry(monkeypatch, tmp_path
     class FrozenDateTime(datetime):
         @classmethod
         def now(cls, tz=None):
-            if event == "schedule":
+            if is_recovery:
                 return cls(2026, 10, 30, 9, 0, tzinfo=tz)
             return cls(2026, 10, 29, 18, 0, tzinfo=tz)
     monkeypatch.setattr(run, "datetime", FrozenDateTime)
@@ -399,8 +404,9 @@ def test_close_delivery_uses_separate_key_and_blocks_retry(monkeypatch, tmp_path
     monkeypatch.setattr(run, "MarketData", FakeMarket)
     monkeypatch.setattr(run, "Telegram", FakeTelegram)
     monkeypatch.setenv("GITHUB_EVENT_NAME", event)
-    monkeypatch.setenv("SCHEDULE_CRON", "27 7 * * 1-5")
-    monkeypatch.setenv("TRADE_DATE", "")
+    monkeypatch.setenv("SCHEDULE_CRON", SAME_DAY_RECOVERY_CRON)
+    monkeypatch.setenv("TRADE_DATE", "2026-10-29" if dispatch_source == "apps_script" else "")
+    monkeypatch.setenv("DISPATCH_SOURCE", dispatch_source)
     monkeypatch.setenv("SLOT", "close")
     monkeypatch.setenv("DRY_RUN", "false")
     monkeypatch.setenv("RESEND", "false")
@@ -409,17 +415,19 @@ def test_close_delivery_uses_separate_key_and_blocks_retry(monkeypatch, tmp_path
     monkeypatch.delenv("VALUATION_CONSENSUS_TREND_PERIOD", raising=False)
     monkeypatch.setenv("RUNNER_TEMP", str(tmp_path / "runner"))
     args = ["--output-dir", str(tmp_path)]
-    if event == "workflow_dispatch":
+    if dispatch_source == "manual":
         args.extend(["--trade-date", "2026-10-29"])
     assert run.main(args) == 0
     assert values["20261029_close"]["status"] == "sent"
     first_log = json.loads((tmp_path / "run.json").read_text(encoding="utf-8"))
     assert first_log["trade_date"] == "2026-10-29"
-    assert first_log.get("previous_close_recovery", False) == (event == "schedule")
+    assert first_log.get("previous_close_recovery", False) == is_recovery
+    assert first_log.get("dispatch_source") == ("apps_script" if dispatch_source == "apps_script" else None)
     assert first_log["archive_ready"] is True
     assert first_log["prices_verified_at"] <= first_log["consensus_collected_at"] <= first_log["checked_at"]
     assert first_log["checked_at"] <= first_log["send_started_at"] <= first_log["sent_at"]
-    assert not first_log["delivery_deadline_met"]
+    assert first_log["delivery_deadline_met"] == (not is_recovery)
+    assert first_log["delivery_deadline_kst"] == "2026-10-29T21:00:00+09:00"
     _, rows = records(TEMPLATE)
     quotes = FakeMarket().collect_verified_close(rows, date(2026, 10, 29))
     market_calls.pop()  # verification fixture is not a production collection
@@ -501,7 +509,7 @@ def test_same_day_collection_polls_one_sentinel_then_fetches_each_code_once():
     client.kis_regular_close_snapshot = snapshot
     client.sleep = sleeps.append
     quotes = client.collect_same_day_close(['005930', '000660'], date(2026, 10, 30),
-        now=lambda: datetime(2026, 10, 30, 16, 0, tzinfo=ZoneInfo('Asia/Seoul')))
+        now=lambda: datetime(2026, 10, 30, 20, 0, tzinfo=ZoneInfo('Asia/Seoul')))
     assert set(quotes) == {'005930', '000660'}
     assert calls == ['005930', '005930', '000660']
     assert sleeps == [300, 0.2]
@@ -520,7 +528,7 @@ def test_same_day_partial_missing_is_marked_without_stale_substitution(tmp_path)
     client.kis_regular_close_snapshot = snapshot
     day = date(2026, 10, 30)
     quotes = client.collect_same_day_close(['005930', '000660'], day,
-        now=lambda: datetime(2026, 10, 30, 16, 45, tzinfo=ZoneInfo('Asia/Seoul')))
+        now=lambda: datetime(2026, 10, 30, 20, 45, tzinfo=ZoneInfo('Asia/Seoul')))
     verify_close_quotes(quotes, ['005930', '000660'], day)
     assert quotes['000660'].price is None and quotes['000660'].reason
     _, rows = records(TEMPLATE)
@@ -570,13 +578,12 @@ def test_kis_session_error_is_retried_only_twice():
 
 
 @pytest.mark.parametrize("started,cron,day,scheduled_at", [
-    ("2026-12-10T16:07", "7 7 * * 1-5", "2026-12-10", "2026-12-10T16:07"),
-    ("2026-12-11T08:58", "7 7 * * 1-5", "2026-12-10", "2026-12-10T16:07"),
-    ("2026-12-11T09:31", "27 7 * * 1-5", "2026-12-10", "2026-12-10T16:27"),
+    ("2026-12-10T20:30", SAME_DAY_RECOVERY_CRON, "2026-12-10", "2026-12-10T20:30"),
+    ("2026-12-11T09:31", SAME_DAY_RECOVERY_CRON, "2026-12-10", "2026-12-10T20:30"),
     ("2026-12-11T08:37", PREVIOUS_CLOSE_CRON, "2026-12-10", "2026-12-11T08:37"),
     ("2026-12-12T08:37", PREVIOUS_CLOSE_CRON, "2026-12-11", "2026-12-12T08:37"),
-    ("2026-12-12T21:00", "27 7 * * 1-5", "2026-12-11", "2026-12-11T16:27"),
-    ("2026-12-14T09:31", "27 7 * * 1-5", None, None),
+    ("2026-12-12T21:00", SAME_DAY_RECOVERY_CRON, "2026-12-11", "2026-12-11T20:30"),
+    ("2026-12-14T09:31", SAME_DAY_RECOVERY_CRON, None, None),
     ("2026-12-13T07:59", PREVIOUS_CLOSE_CRON, None, None),
 ])
 def test_scheduled_close_selects_one_eligible_date(started, cron, day, scheduled_at):
@@ -587,10 +594,10 @@ def test_scheduled_close_selects_one_eligible_date(started, cron, day, scheduled
 
 
 @pytest.mark.parametrize("started,cron,trade_date,status", [
-    ("2026-10-30T16:07", "7 7 * * 1-5", "2026-10-29", "stale_schedule_skipped"),
-    ("2026-10-30T04:15", "7 7 * * 1-5", "", "recovery_waiting_for_krx"),
+    ("2026-10-30T20:30", SAME_DAY_RECOVERY_CRON, "2026-10-29", "stale_schedule_skipped"),
+    ("2026-10-30T04:15", SAME_DAY_RECOVERY_CRON, "", "recovery_waiting_for_krx"),
     ("2026-10-30T16:37", "17,37 7 * * 1-5", "", "stale_schedule_skipped"),
-    ("2026-11-01T16:27", "27 7 * * 1-5", "", "stale_schedule_skipped"),
+    ("2026-11-01T20:30", SAME_DAY_RECOVERY_CRON, "", "stale_schedule_skipped"),
 ])
 def test_ineligible_schedule_skips_before_market_or_ledger(monkeypatch, tmp_path, started, cron, trade_date, status):
     import valuation.run as run
@@ -656,9 +663,9 @@ def test_empty_krx_on_open_day_fails_without_second_price_collection(monkeypatch
     assert 'empty or not yet published' in json.loads((tmp_path / 'run.json').read_text())['error']
 
 @pytest.mark.parametrize("started,cron,expected_at,status,exit_code", [
-    ("2026-11-03T16:27", "27 7 * * 1-5", "2026-11-03T16:27", "sent", 0),
-    ("2026-11-03T18:10", "27 7 * * 1-5", "2026-11-03T16:27", "sent", 0),
-    ("2026-11-04T09:31", "27 7 * * 1-5", "2026-11-03T16:27", "sent", 0),
+    ("2026-11-03T20:30", SAME_DAY_RECOVERY_CRON, "2026-11-03T20:30", "sent", 0),
+    ("2026-11-03T22:10", SAME_DAY_RECOVERY_CRON, "2026-11-03T20:30", "sent", 0),
+    ("2026-11-04T09:31", SAME_DAY_RECOVERY_CRON, "2026-11-03T20:30", "sent", 0),
     ("2026-11-04T08:37", PREVIOUS_CLOSE_CRON, "2026-11-04T08:37", "sending", 1),
     ("2026-11-04T08:37", PREVIOUS_CLOSE_CRON, "2026-11-04T08:37", "market_closed", 0),
 ])

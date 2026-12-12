@@ -1,0 +1,115 @@
+const assert = require('node:assert/strict');
+const { readFileSync } = require('node:fs');
+const { join } = require('node:path');
+const test = require('node:test');
+const vm = require('node:vm');
+
+const source = readFileSync(join(__dirname, 'Code.gs'), 'utf8');
+
+function environment({ timestamp = '2026-12-11 5 2000', ledger = 404,
+  mainRuns = [], recoveryRuns = [], dispatch = 200, token = 'test-token' } = {}) {
+  const values = new Map([['VALUATION_GITHUB_TOKEN', token]]);
+  const calls = [];
+  const triggers = [];
+  const response = (code, content) => ({
+    getResponseCode: () => code,
+    getContentText: () => JSON.stringify(content),
+  });
+  const context = vm.createContext({
+    console: { info() {} },
+    Utilities: { formatDate: (_, zone) => {
+      assert.equal(zone, 'Asia/Seoul');
+      return timestamp;
+    } },
+    PropertiesService: { getScriptProperties: () => ({
+      getProperty: (key) => values.get(key),
+      setProperty: (key, value) => values.set(key, value),
+    }) },
+    LockService: { getScriptLock: () => ({ tryLock: () => true, releaseLock() {} }) },
+    ScriptApp: {
+      getProjectTriggers: () => triggers,
+      newTrigger: (handler) => ({ timeBased: () => ({
+        everyMinutes: (minutes) => ({
+          create: () => triggers.push({ getHandlerFunction: () => handler, minutes }),
+        }),
+      }) }),
+    },
+    UrlFetchApp: { fetch: (url, options) => {
+      calls.push({ url, options });
+      if (url.includes('/contents/')) return response(ledger);
+      if (url.endsWith('/valuation.yml')) return response(200, { state: 'active' });
+      if (url.endsWith('/dispatches')) {
+        if (dispatch === 'lost') throw new Error('simulated lost response');
+        return response(dispatch);
+      }
+      assert.match(url, /\/runs\?branch=main&per_page=100&created=/);
+      assert.match(decodeURIComponent(url), /created=>=2026-12-10T15:00:00Z$/);
+      const runs = url.includes('valuation-recovery.yml') ? recoveryRuns : mainRuns;
+      return response(200, { workflow_runs: runs, total_count: runs.length });
+    } },
+  });
+  vm.runInContext(source, context);
+  return { calls, triggers, run: context.dispatchValuationClose, install: context.installValuationTrigger };
+}
+
+test('weekends and times outside the dispatch window make no GitHub requests', () => {
+  for (const timestamp of ['2026-12-11 5 1959', '2026-12-11 5 2030', '2026-12-12 6 2005']) {
+    const env = environment({ timestamp });
+    assert.equal(env.run(), 'outside_window');
+    assert.equal(env.calls.length, 0);
+  }
+});
+
+test('any existing delivery claim stops before looking for runs', () => {
+  const env = environment({ ledger: 200 });
+  assert.equal(env.run(), 'ledger_record_exists');
+  assert.equal(env.calls.length, 1);
+  assert.match(env.calls[0].url, /20261211_close\.json\?ref=valuation-delivery-ledger$/);
+});
+
+test('a queued main run or running recovery suppresses dispatch', () => {
+  for (const opts of [{ mainRuns: [{ status: 'queued' }] }, { recoveryRuns: [{ status: 'in_progress' }] }]) {
+    const env = environment(opts);
+    assert.equal(env.run(), 'workflow_running');
+    assert.ok(env.calls.every(({ options }) => options.method === 'get'));
+  }
+});
+
+for (const dispatch of [200, 204]) {
+  test('dispatches the exact KST date in production mode only once (HTTP ' + dispatch + ')', () => {
+    const env = environment({ dispatch, mainRuns: [{ status: 'completed', conclusion: 'failure' }] });
+    assert.equal(env.run(), 'requested');
+    assert.equal(env.run(), 'already_requested');
+    assert.equal(env.calls.length, 4);
+    assert.deepEqual(JSON.parse(env.calls[3].options.payload), {
+      ref: 'main',
+      inputs: {
+        trade_date: '2026-12-11', slot: 'close', dry_run: 'false', test_send: 'false',
+        resend: 'false', dispatch_source: 'apps_script',
+      },
+    });
+  });
+}
+
+test('a ledger API error prevents dispatch and leaves no dispatch attempt', () => {
+  const env = environment({ ledger: 503 });
+  assert.throws(env.run, /ledger check failed: HTTP 503/);
+  assert.throws(env.run, /ledger check failed: HTTP 503/);
+  assert.ok(env.calls.every(({ options }) => options.method === 'get'));
+});
+
+test('a lost POST response never causes another POST', () => {
+  const env = environment({ dispatch: 'lost' });
+  assert.throws(env.run, /response unavailable/);
+  assert.equal(env.run(), 'already_requested');
+  assert.equal(env.calls.filter(({ options }) => options.method === 'post').length, 1);
+});
+
+test('install registers a single timer after checking the workflow connection', () => {
+  const env = environment();
+  env.install();
+  env.install();
+  assert.equal(env.triggers.length, 1);
+  assert.equal(env.triggers[0].minutes, 5);
+  assert.throws(environment({ token: '' }).install, /VALUATION_GITHUB_TOKEN/);
+});

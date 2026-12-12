@@ -56,9 +56,9 @@ FnGuide 컨센서스 화면의 현재, 1개월 전, 3개월 전, 6개월 전, 1�
 
 ## 당일 종가 운영
 
-평일 **16:07 KST(07:07 UTC)**에 기본 실행을 예약하고, **16:27 KST(07:27 UTC)**에 복구를 한 번 확인합니다. 복구는 기본 워크플로의 코드를 재사용하고, 같은 당일 전송 기록을 확인한 뒤 필요한 경우에만 시세와 컨센서스를 수집합니다. 작업 제한은 25분입니다. 보고서는 **당일 KRX 정규장 15:30 종가**로 만들고 **17:00 KST까지** `@Biyosi_bot`과의 1:1 대화로 보내는 것이 목표입니다.
+평일 **20:00 KST부터** Google Apps Script가 `workflow_dispatch`로 기본 실행을 요청합니다. GitHub Actions의 **20:30 KST(11:30 UTC)** 복구는 같은 코드를 사용하고 전송 원장을 확인합니다. 작업 제한은 25분입니다. 보고서는 **당일 KRX 정규장 15:30 종가**로 만들고 `@Biyosi_bot`과의 1:1 대화로 보냅니다.
 
-당일 예약 시간이 지난 뒤 시작한 실행은 그날 종가를 사용합니다. 오후 예약이 한국시간 다음 날의 해당 예약 시각 전에 시작하면 전날 종가만 복구합니다. 토요일에 늦게 시작한 오후 예약은 금요일을 확인합니다. 전날이 휴장일이면 엑셀 생성과 전송을 건너뜁니다. 이전 날짜를 조회할 때는 KRX 확정 일별매매정보를 사용합니다.
+Apps Script는 요청 시 거래일을 지정합니다. GitHub 당일 복구 예약은 지연되어 다음 날 20:30 전에 시작하면 전날 종가만 복구합니다. 토요일에 시작한 당일 복구 예약은 금요일을 확인합니다. 휴장일에는 엑셀 생성과 전송을 건너뜁니다. 이전 날짜를 조회할 때는 KRX 확정 일별매매정보를 사용합니다.
 
 자정부터 오전 8시 전까지 시작한 지연 실행은 KRX 조회를 보류합니다. 복구 워크플로는 **화~토 08:37 KST(월~금 23:37 UTC)** 에도 바로 전날 한 회차의 전송 기록을 확인합니다. 기록이 없는 경우에만 KRX 자료를 조회하므로 금요일 누락분은 토요일 아침에 복구할 수 있습니다. 주말 너머의 날짜까지 자동으로 소급하지 않습니다. 더 오래된 거래일을 재작업하려면 수동 실행에서 날짜를 지정합니다.
 
@@ -68,17 +68,25 @@ KRX Open API의 당일 일별매매정보는 2026-10-30 23:18 KST에도 비어 �
 
 [한국투자증권 공식 분봉 API 예제](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/inquire_time_itemchartprice/inquire_time_itemchartprice.py) · [KIS 시장 코드 설명](https://github.com/koreainvestment/open-trading-api/blob/main/MCP/Kis%20Trading%20MCP/configs/domestic_stock.json) · [GitHub 예약 문법과 시간대](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onschedule)
 
+### 20시 Apps Script 실행 요청 설정
+
+1. [Apps Script](https://script.google.com/home)에서 본인만 편집할 수 있는 프로젝트에 [Code.gs](apps_script/Code.gs)와 [appsscript.json](apps_script/appsscript.json)을 저장합니다.
+2. [GitHub 세분화된 토큰](https://github.com/settings/personal-access-tokens/new)을 이 저장소로 제한해 만들고 저장소 권한의 **Actions: Read and write**를 선택합니다. Apps Script **프로젝트 설정 → 스크립트 속성**에서 `VALUATION_GITHUB_TOKEN`으로 등록합니다. KIS, KRX, 텔레그램 토큰은 기존 GitHub Secrets에서 사용합니다.
+3. 편집기에서 `checkValuationConnection`을 실행해 GitHub 워크플로 조회를 확인하고, `installValuationTrigger`를 한 번 실행해 트리거를 등록합니다. 첫 실행의 Google 권한 확인은 계정 소유자가 진행합니다.
+
+트리거는 5분 간격으로 동작하며, 평일 **20:00 이상 20:30 미만 KST**에만 GitHub에 접근합니다. 전송 원장이 있거나 기본·복구 워크플로가 진행 중이면 실행을 요청하지 않습니다. GitHub가 요청을 받았는지 불명확한 경우를 포함해 Apps Script의 실행 요청은 날짜당 최대 한 번입니다. 당일·다음 날 재시도는 GitHub 복구 워크플로가 담당합니다. Apps Script에서 실행 요청을 접수해도 실제 시작은 GitHub 러너 상태에 따라 달라집니다. [Apps Script 시간 트리거](https://developers.google.com/apps-script/reference/script/clock-trigger-builder#everyMinutes(Integer)) · [GitHub 실행 요청 API](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event)
+
 ## 조회 및 실패 처리
 
 1. `YYYYMMDD_close` 전송 기록에 `sent`, `sending`, `market_closed`가 있으면 시세 API 호출 전에 종료합니다.
-2. 당일에는 KIS 휴장일 API를 한 번 확인합니다. 거래일이면 대표 종목 한 개의 당일 KRX 15:30 분봉과 상장주식 수를 확인합니다. 자료가 아직 없으면 16:45 KST까지 최대 5분 간격으로 그 종목만 다시 조회합니다.
+2. 당일에는 KIS 휴장일 API를 한 번 확인합니다. 거래일이면 대표 종목 한 개의 당일 KRX 15:30 분봉과 상장주식 수를 확인합니다. 자료가 아직 없으면 20:45 KST를 넘기지 않는 범위에서 5분 간격으로 그 종목만 최대 두 번 더 조회합니다.
 3. 대표 종목이 확인되면 나머지 종목의 15:30 분봉, 상장주식 수, 종가 시점 누적 거래량을 각각 조회합니다. 종목 간 0.2초 간격을 두며 한 실행의 토큰을 재사용합니다. 재조회는 가능한 시간 안에서 누락 종목에만 한 번 적용합니다.
 4. 당일 날짜·KRX 시장·정확한 15:30 시각·가격·상장주식 수를 검증합니다. 일부 종목만 실패하면 해당 값과 시가총액·PER·POR을 `미확인`/`미산출`로 두고 메시지에 부분 누락을 표시합니다. 전체 실패나 파일 검증 실패면 정상 보고서를 보내지 않고 실패 알림을 보냅니다. HTTP 429·인증 오류는 수집을 중단하고 반복 요청하지 않습니다.
 5. 종목코드로 시세와 컨센서스를 연결해 승인된 서식을 유지하고, 생성 후 코드·날짜·가격·출처·계산 결과를 다시 검증합니다. 이익 추정치가 없는 종목은 가격 확인에 성공해도 PER/POR이 미산출일 수 있습니다.
 
-**마감은 17:00 KST입니다.** 17:00 이후 전송 시 메시지에 `[17시 이후 지연]`을 표시합니다. **Actions → 실행 → Summary**에서 예약 시각, 러너와 보고서 코드 시작 시각, 종가·컨센서스·엑셀 검증, Telegram 응답, Drive와 Notion 보관을 각각 확인할 수 있습니다. `run.json`에는 예약 지연과 마감 준수 여부가, `archive.json`에는 두 보관처의 결과와 처리 시각이 기록됩니다.
+전송 목표 시각은 **21:00 KST**이며 이후 전송에는 `[지연 전송]`을 표시합니다. **Actions → 실행 → Summary**에서 예약 시각, 러너와 보고서 코드 시작 시각, 종가·컨센서스·엑셀 검증, Telegram 응답, Drive와 Notion 보관을 각각 확인할 수 있습니다. `run.json`에는 예약 지연과 목표 시각 준수 여부가, `archive.json`에는 두 보관처의 결과와 처리 시각이 기록됩니다.
 
-기본과 복구 예약은 같은 GitHub 예약 서비스에 의존합니다. 둘 다 지연되거나 누락될 수 있으며, 생성되지 않은 실행은 Summary도 남기지 않습니다. 이 경우 [Actions 실행 목록](https://github.com/biyosi77/biyosi77/actions/workflows/valuation.yml)과 전송 대장을 확인합니다. [GitHub 예약 지연 안내](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)
+기본 실행은 Apps Script가 요청하고 복구 예약은 GitHub 스케줄러가 요청합니다. 워크플로와 러너는 GitHub Actions에서 동작합니다. 실행이 지연되면 [Actions 실행 목록](https://github.com/biyosi77/biyosi77/actions/workflows/valuation.yml)과 전송 대장을 확인합니다. [GitHub 예약 지연 안내](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)
 
 ## 수동 실행과 중복 방지
 
@@ -93,9 +101,10 @@ Actions → **KRX 2027 valuation** → **Run workflow**에서 `trade_date`를 `Y
 ```sh
 pip install -r valuation/requirements.txt
 python -m pytest valuation/tests -q
+node --test valuation/apps_script/dispatch.test.cjs
 ```
 
-테스트는 당일 시점 선택, 휴장, 날짜·시장 검증, 누락 처리, 종목 매핑·계산, 중복 전송 방지를 확인합니다. 수동 실행에서는 테스트를 돌리고, 정기 실행에서는 시세 작업만 수행합니다.
+테스트는 당일 시점 선택, 휴장, 날짜·시장 검증, 누락 처리, 종목 매핑·계산, 중복 전송 방지와 Apps Script의 요청 조건을 확인합니다. 기본 수동 실행에서는 Python 테스트를 실행하고, Apps Script와 복구 예약에서는 보고서 작업을 바로 수행합니다.
 
 
 ## 종목 목록 확장 (2026-11-16)

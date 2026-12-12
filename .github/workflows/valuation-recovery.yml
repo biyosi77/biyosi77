@@ -1,8 +1,8 @@
 name: Valuation close recovery
 on:
   schedule:
-    # UTC 07:27 = KST 16:27.
-    - cron: '27 7 * * 1-5'
+    # UTC 11:30 = KST 20:30.
+    - cron: '30 11 * * 1-5'
     # Mon-Fri 23:37 UTC = Tue-Sat 08:37 KST. Check only yesterday's close.
     - cron: '37 23 * * 1-5'
   workflow_dispatch:

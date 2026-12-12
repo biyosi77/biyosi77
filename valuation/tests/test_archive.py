@@ -127,7 +127,7 @@ def test_summary_distinguishes_delivery_and_archive_results():
          "notion": {"status": "failed", "finished_at": "2026-12-08T17:02:06+09:00"}},
     )
     assert "| 엑셀 검증 | 2026-12-08 17:01:00 |" in summary
-    assert "| 텔레그램 전송 확인 | 2026-12-08 17:02:01 · 17시 이후 |" in summary
+    assert "| 텔레그램 전송 확인 | 2026-12-08 17:02:01 · 전송 목표 시각 이후 |" in summary
     assert "| Google Drive 보관 | 완료" in summary
     assert "| Notion 보관 | 실패" in summary
     assert "사전 테스트에서 중단" in render({}, {}, tests_outcome="failure")

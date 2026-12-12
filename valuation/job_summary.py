@@ -58,7 +58,7 @@ def render(run, archive, *, tests_outcome="", report_outcome="", archive_outcome
     sent_at = run.get("sent_at")
     confirmed = stamp(sent_at)
     if sent_at and run.get("delivery_deadline_met") is False:
-        confirmed += " · 17시 이후"
+        confirmed += " · 전송 목표 시각 이후"
     if sent_at and status != "sent":
         confirmed += " · 전송 대장 확인 필요"
     if not sent_at and run.get("prior_sent_at"):

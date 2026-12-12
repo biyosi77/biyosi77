@@ -1,10 +1,6 @@
 name: KRX 2027 valuation
 
 on:
-  schedule:
-    # Same-day regular-session close; verify exact KIS KRX(J) 15:30 minute bars.
-    # Explicit UTC: 07:07 UTC = 16:07 Asia/Seoul, Monday-Friday.
-    - cron: '7 7 * * 1-5'
   workflow_call:
   workflow_dispatch:
     inputs:
@@ -33,6 +29,12 @@ on:
         required: true
         default: false
         type: boolean
+      dispatch_source:
+        description: '실행 요청 출처'
+        required: false
+        default: manual
+        type: choice
+        options: [manual, apps_script]
 
 permissions:
   contents: write
@@ -48,6 +50,7 @@ jobs:
     env:
       TZ: Asia/Seoul
       TRADE_DATE: ${{ inputs.trade_date }}
+      DISPATCH_SOURCE: ${{ inputs.dispatch_source }}
       SLOT: close
       SCHEDULE_CRON: ${{ github.event.schedule }}
       DRY_RUN: ${{ github.event_name == 'schedule' && 'false' || inputs.dry_run }}
@@ -74,7 +77,7 @@ jobs:
         run: pip install -r valuation/requirements.txt
       - name: Core tests
         id: tests
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && inputs.dispatch_source != 'apps_script'
         run: python -m pytest valuation/tests -q
       - name: Build, validate, and optionally send
         id: report
