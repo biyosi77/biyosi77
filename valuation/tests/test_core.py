@@ -702,3 +702,102 @@ def test_recovery_checks_ledger_before_market_access(monkeypatch, tmp_path, star
         datetime.fromisoformat(started) - datetime.fromisoformat(expected_at)).total_seconds()
     if status == "sent":
         assert log["prior_sent_at"] == "2026-11-03T16:13:00+09:00"
+
+
+def test_same_day_run_parallelizes_market_and_consensus_and_cancels_on_market_error(monkeypatch, tmp_path):
+    import threading
+    from datetime import timedelta
+    import valuation.run as run
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 14, 16, 0, 0, tzinfo=tz)
+
+    barrier = threading.Barrier(2, timeout=2)
+    seen_cancel = []
+
+    class FakeMarket:
+        def is_open(self, day):
+            return True
+
+        def collect_same_day_close(self, rows, day):
+            barrier.wait()
+            return {
+                code: Quote(
+                    10000 + i, 1_000_000, "KIS KRX(J) 15:30 분봉; KIS 상장주식수",
+                    "15:30 KST 정규장 종가", "2026-12-14T16:00:00+09:00", trade_date=day.isoformat(),
+                    volume=5000 + i, volume_source="KIS KRX(J) inquire-time-itemconclusion output2.acml_vol",
+                    volume_basis="2026-12-14 15:30:19 KST 종가 체결",
+                    volume_checked_at="2026-12-14T16:00:00+09:00", volume_evidence="ok",
+                )
+                for i, code in enumerate(rows)
+            }
+
+        def collect_verified_close(self, rows, day):
+            return {
+                code: Quote(
+                    10000 + i, 1_000_000, "KRX stk_bydd_trd", "15:30 KST 정규장 종가",
+                    "2026-12-14T16:00:00+09:00", trade_date=day.isoformat(),
+                )
+                for i, code in enumerate(rows)
+            }
+
+    def fake_consensus(rows, day, *, trend_codes=(), trend_period=None, cancel_event=None):
+        assert cancel_event is not None and not cancel_event.is_set()
+        barrier.wait()
+        return {
+            code: {
+                "years": {
+                    y: {
+                        "basis": "연결", "month": "12",
+                        "period": f"{y}.12({'A' if y == 2025 else 'E'})",
+                        "net": 100.0, "op": 200.0, "net_total_yoy": 0.1, "op_yoy": 0.1, "roe": 0.1,
+                    }
+                    for y in range(2025, 2029)
+                },
+                "source": "FnGuide", "checked": "2026-12-14T16:00:01+09:00", "reason": "",
+                **({"trend_reason": "시계열 표 확인 실패"} if code in trend_codes else {}),
+            }
+            for code in rows
+        }
+
+    monkeypatch.setattr(run, "datetime", FrozenDateTime)
+    monkeypatch.setattr(run, "MarketData", FakeMarket)
+    monkeypatch.setattr(run, "fetch_consensus", fake_consensus)
+    monkeypatch.setattr(run, "prior_close", lambda market, rows, day:
+        (day - timedelta(days=3), market.collect_verified_close(rows, day - timedelta(days=3))))
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+    monkeypatch.setenv("TRADE_DATE", "2026-12-14")
+    monkeypatch.setenv("DISPATCH_SOURCE", "manual")
+    monkeypatch.setenv("SLOT", "close")
+    monkeypatch.setenv("DRY_RUN", "true")
+    monkeypatch.setenv("VALUATION_CONSENSUS_TREND_CODES", "all")
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path / "runner"))
+
+    out_dir = tmp_path / "out1"
+    assert run.main(["--output-dir", str(out_dir)]) == 0
+    log = json.loads((out_dir / "run.json").read_text(encoding="utf-8"))
+    assert log["status"] == "validated"
+    assert log["prices_verified_at"] <= log["consensus_collected_at"] <= log["checked_at"]
+    assert (out_dir / "valuation_20261214_close.xlsx").is_file()
+    assert (tmp_path / "runner" / "valuation-private" / "valuation_20261214_close.xlsx").is_file()
+
+    # Market failure sets cancel_event and waits for consensus thread cleanly
+    class FailingMarket(FakeMarket):
+        def collect_same_day_close(self, rows, day):
+            raise DataError("market collection failed")
+
+    def cancelling_consensus(rows, day, *, trend_codes=(), trend_period=None, cancel_event=None):
+        seen_cancel.append(cancel_event)
+        assert cancel_event.wait(timeout=2) is True
+        raise DataError("FnGuide consensus collection cancelled")
+
+    monkeypatch.setattr(run, "MarketData", FailingMarket)
+    monkeypatch.setattr(run, "fetch_consensus", cancelling_consensus)
+    out_dir2 = tmp_path / "out2"
+    assert run.main(["--output-dir", str(out_dir2)]) == 1
+    assert len(seen_cancel) == 1 and seen_cancel[0].is_set()
+    log2 = json.loads((out_dir2 / "run.json").read_text(encoding="utf-8"))
+    assert log2["status"] == "failed"
+    assert log2["failure_stage"] == "market_data"

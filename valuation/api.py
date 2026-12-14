@@ -24,6 +24,14 @@ class KRXCloseEmpty(DataError):
     """Both KRX daily market datasets contain no rows for the requested date."""
 
 
+class VolumeReconciliationError(DataError):
+    """Volume reconciliation failure carrying sanitized numeric diagnostics."""
+
+    def __init__(self, message: str, evidence: str = ""):
+        super().__init__(message)
+        self.evidence = evidence
+
+
 @dataclass(frozen=True)
 class Quote:
     price: int | None
@@ -100,17 +108,37 @@ def reconcile_closing_volume(rows, day, close_price, auction_volume):
     before = [row for row in valid if row[0] < "153000"]
     closing = [row for row in valid if row[0] >= "153000"]
     if not before:
-        raise DataError("종가 직전 누적 거래량 미확인: 분봉 대사 불가")
+        raise VolumeReconciliationError(
+            "종가 직전 누적 거래량 미확인: 분봉 대사 불가",
+            f"정규장 체결 {len(valid)}건(15:30 이전 0건, 15:30 이후 {len(closing)}건), 15:30 분봉 체결량 {auction_volume}",
+        )
     prior = max(before)
     final = max(closing) if closing else prior
     if final[2] != close_price:
-        raise DataError("거래량 체결 가격과 15:30 종가 불일치")
+        raise VolumeReconciliationError(
+            "거래량 체결 가격과 15:30 종가 불일치",
+            f"마감 체결 {final[0]} 가격 {final[2]} != 15:30 종가 {close_price} "
+            f"(직전 {prior[0]} 누적 {prior[1]}, 마감 누적 {final[1]}, 분봉 체결량 {auction_volume})",
+        )
     if auction_volume > 0 and not closing:
-        raise DataError("종가 동시호가 체결 미확인")
+        raise VolumeReconciliationError(
+            "종가 동시호가 체결 미확인",
+            f"15:30 체결 0건 (직전 {prior[0]} 누적 {prior[1]}, 15:30 분봉 체결량 {auction_volume})",
+        )
     if any(row[2] != close_price for row in closing):
-        raise DataError("종가 동시호가 체결 가격 불일치")
+        mismatched = sorted({row[2] for row in closing if row[2] != close_price})
+        raise VolumeReconciliationError(
+            "종가 동시호가 체결 가격 불일치",
+            f"15:30 체결 가격 {mismatched} != 종가 {close_price} "
+            f"(15:30 체결 {len(closing)}건, 직전 {prior[0]} 누적 {prior[1]}, 마감 누적 {final[1]})",
+        )
     if final[1] - prior[1] != auction_volume:
-        raise DataError("종가 누적 거래량 증분과 15:30 분봉 체결량 불일치")
+        delta = final[1] - prior[1]
+        raise VolumeReconciliationError(
+            "종가 누적 거래량 증분과 15:30 분봉 체결량 불일치",
+            f"직전 {prior[0]} 누적 {prior[1]} → 마감 {final[0]} 누적 {final[1]} "
+            f"(증분 {delta} != 15:30 분봉 체결량 {auction_volume}, 15:30 체결 {len(closing)}건)",
+        )
     evidence = (f"직전 {prior[0]} 누적 {prior[1]} + "
                 f"15:30 분봉 체결량 {auction_volume} = 마감 누적 {final[1]}")
     return final[1], f"{day.isoformat()} {final[0][:2]}:{final[0][2:4]}:{final[0][4:]} KST 종가 체결", evidence
@@ -303,6 +331,7 @@ class MarketData:
             if any(term in str(exc) for term in ("rate limited", "EGW00201", "HTTP 401", "HTTP 403", "token")):
                 raise
             volume_reason = str(exc)
+            evidence = getattr(exc, "evidence", "")
         return Quote(bar[1], shares, "KIS KRX(J) 15:30 분봉; KIS 상장주식수",
                      "15:30 KST 정규장 종가", datetime.now(KST).isoformat(timespec="seconds"),
                      "" if shares else "상장주식 수 미확인", day.isoformat(), volume,

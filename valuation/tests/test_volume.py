@@ -3,7 +3,7 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from valuation.api import DataError, KST, MarketData, Quote, reconcile_closing_volume
+from valuation.api import DataError, KST, MarketData, Quote, VolumeReconciliationError, reconcile_closing_volume
 
 
 def trades(day):
@@ -104,3 +104,50 @@ def test_daily_totals_never_overwrite_timed_volume():
         198900, 1000000, "test", "test", "test", trade_date=day.isoformat(), volume=14480594)
     client.closes = lambda _: pytest.fail("unnecessary same-day KRX fallback")
     assert client.collect_same_day_close(["005930"], day)["005930"].volume == 14480594
+
+
+def test_volume_reconciliation_failure_records_diagnostic_evidence():
+    day = datetime.now(KST).date()
+
+    # wrong_volume
+    rows_wrong_vol = trades(day)
+    rows_wrong_vol[0]["acml_vol"] = "15289184"
+    with pytest.raises(VolumeReconciliationError) as exc_vol:
+        reconcile_closing_volume(rows_wrong_vol, day, 198900, 1441102)
+    assert isinstance(exc_vol.value, DataError)
+    assert "13039492" in exc_vol.value.evidence
+    assert "15289184" in exc_vol.value.evidence
+    assert "1441102" in exc_vol.value.evidence
+
+    # missing_predecessor
+    with pytest.raises(VolumeReconciliationError) as exc_pred:
+        reconcile_closing_volume(trades(day)[:1], day, 198900, 1441102)
+    assert "15:30 이전 0건" in exc_pred.value.evidence
+    assert "1441102" in exc_pred.value.evidence
+
+    # missing_auction (last regular trade matches close price, but no 15:30 execution rows)
+    with pytest.raises(VolumeReconciliationError) as exc_auc:
+        reconcile_closing_volume(trades(day)[1:], day, 198500, 1441102)
+    assert "15:30 체결 0건" in exc_auc.value.evidence
+    assert "13039492" in exc_auc.value.evidence
+
+    # wrong_price
+    rows_wrong_price = trades(day)
+    rows_wrong_price[0]["stck_prpr"] = "197300"
+    with pytest.raises(VolumeReconciliationError) as exc_price:
+        reconcile_closing_volume(rows_wrong_price, day, 198900, 1441102)
+    assert "197300" in exc_price.value.evidence
+    assert "198900" in exc_price.value.evidence
+
+    # End-to-end through MarketData.kis_regular_close_snapshot
+    client = MarketData.__new__(MarketData)
+    client.minute = lambda *args, **kwargs: ("153000", 198900, 1441102)
+    client.current_shares = lambda _: 1_000_000
+    client.kis = lambda *args: {"output2": rows_wrong_vol}
+    quote = client.kis_regular_close_snapshot("327260", day)
+    assert quote.price == 198900
+    assert quote.volume is None
+    assert quote.volume_reason == "종가 누적 거래량 증분과 15:30 분봉 체결량 불일치"
+    assert "13039492" in quote.volume_evidence
+    assert "15289184" in quote.volume_evidence
+    assert "1441102" in quote.volume_evidence

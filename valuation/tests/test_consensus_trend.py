@@ -1,10 +1,13 @@
 import json
+import threading
+from datetime import date
 from unittest.mock import Mock
 
 import pytest
 from openpyxl import Workbook, load_workbook
 
-from valuation.consensus import read_trend
+from valuation.api import DataError
+from valuation.consensus import fetch_consensus, read_trend
 from valuation.consensus_trend import METRICS, WINDOWS, add_sheet, metric_change, selected_codes, sheet_rows
 
 
@@ -82,3 +85,90 @@ def test_missing_or_nonpositive_baselines_keep_percent_empty():
     assert selected_codes(" all ", {"005930": {}, "000660": {}}) == ("005930", "000660")
     with pytest.raises(ValueError, match="종목코드"):
         selected_codes("999999", {"005930"})
+
+
+def test_fetch_consensus_concurrent_preserves_order_and_aborts_on_restriction(monkeypatch):
+    import valuation.consensus as consensus_mod
+
+    def make_annual_html(code):
+        annual_data = {
+            "header": [
+                {"YYMM": "2025/12", "EP_CHK": " ", "CD": "VAL3"},
+                {"YYMM": "2026/12", "EP_CHK": "E", "CD": "VAL4"},
+                {"YYMM": "2027/12", "EP_CHK": "E", "CD": "VAL5"},
+            ],
+            "data": [
+                {"AC_CODE": "121450", "LVL": 1, "NAME": "영업이익", "VAL3": "100", "VAL4": "120", "VAL5": "140"},
+                {"AC_CODE": "121450", "LVL": 2, "NAME": " 전년동기대비", "VAL4": "20", "VAL5": "16.67"},
+                {"AC_CODE": "122700", "LVL": 1, "NAME": "당기순이익", "VAL3": "80", "VAL4": "96", "VAL5": "112"},
+                {"AC_CODE": "122700", "LVL": 2, "NAME": " 전년동기대비", "VAL4": "20", "VAL5": "16.67"},
+                {"AC_CODE": "122710", "LVL": 1, "NAME": "당기순이익(지배)", "VAL3": "80", "VAL4": "96", "VAL5": "112"},
+            ],
+        }
+        return (
+            f"consensus.init({{cmp_cd: '{code}', consol_typ:'C', perforTrend: "
+            + json.dumps(annual_data) + "});\n" + html(dataset())
+        )
+
+    roe_payload = {
+        "dataset": {
+            "header": [
+                {"YYMM": "2025/12", "EP_CHK": " ", "CD": "VAL3", "CONSOL_TYPE": "연결"},
+                {"YYMM": "2026/12", "EP_CHK": "E", "CD": "VAL4", "CONSOL_TYPE": "연결"},
+            ],
+            "data": [{"NAME": "ROE", "VAL3": "10.0", "VAL4": "12.5"}],
+        }
+    }
+
+    codes = ["005930", "000660", "035420", "005380", "051910", "006400"]
+    seen_sessions = set()
+    lock = threading.Lock()
+
+    def fake_get(session, url, headers=None):
+        with lock:
+            seen_sessions.add(id(session))
+        code = url.split("cmp_cd=")[1][:6]
+        resp = Mock()
+        if "getSnpFinancial" in url:
+            resp.json.return_value = roe_payload
+        else:
+            resp.text = make_annual_html(code)
+        return resp
+
+    monkeypatch.setattr(consensus_mod, "_get", fake_get)
+    result = fetch_consensus(
+        codes, date(2026, 12, 14), trend_codes=("005930", "035420"), max_workers=4, min_interval=0
+    )
+    assert list(result) == codes
+    assert result["005930"]["years"][2026]["roe"] == pytest.approx(0.125)
+    assert "trend" in result["005930"] and "trend" in result["035420"]
+    assert "trend" not in result["000660"]
+    assert len(seen_sessions) >= 1
+
+    # Restriction (429) triggers early abort
+    many_codes = [f"0000{i:02d}" for i in range(12)]
+    call_count = 0
+
+    def failing_get(session, url, headers=None):
+        nonlocal call_count
+        with lock:
+            call_count += 1
+        if "000000" in url:
+            raise DataError("FnGuide access restricted: HTTP 429")
+        resp = Mock()
+        resp.text = make_annual_html(url.split("cmp_cd=")[1][:6])
+        resp.json.return_value = roe_payload
+        return resp
+
+    monkeypatch.setattr(consensus_mod, "_get", failing_get)
+    with pytest.raises(DataError, match="429"):
+        fetch_consensus(many_codes, date(2026, 12, 14), max_workers=2, min_interval=0.05)
+    assert call_count < len(many_codes) * 2
+
+    # Pre-set cancel_event makes zero requests
+    call_count = 0
+    cancel = threading.Event()
+    cancel.set()
+    with pytest.raises(DataError, match="cancelled"):
+        fetch_consensus(codes, date(2026, 12, 14), max_workers=2, min_interval=0, cancel_event=cancel)
+    assert call_count == 0

@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+import inspect
 import json
 import os
 import sys
+import threading
 from datetime import date, datetime, time as clock_time, timedelta
 from pathlib import Path
 
@@ -143,6 +146,17 @@ def verify_send_day(day, *, allow_historical=False):
         enforce_time(day, "close", now)
 
 
+def _invoke_consensus(rows, day, trend_codes, trend_period, cancel_event):
+    params = inspect.signature(fetch_consensus).parameters
+    kwargs = {}
+    if trend_codes:
+        kwargs["trend_codes"] = trend_codes
+        kwargs["trend_period"] = trend_period
+    if "cancel_event" in params:
+        kwargs["cancel_event"] = cancel_event
+    return fetch_consensus(rows, day, **kwargs)
+
+
 def main(argv=None):
     args = argument_parser().parse_args(argv)
     folder = Path(args.output_dir)
@@ -221,41 +235,6 @@ def main(argv=None):
                 raise DuplicateDelivery(previous["status"])
         stage = "market_data"
         template, rows = records(TEMPLATE)
-        if args.fixture_template_prices:
-            quotes = fixture_quotes(template, rows)
-        else:
-            market = MarketData()
-            if day == now.date():
-                is_open = market.is_open(day)
-                if is_open:
-                    quotes = market.collect_same_day_close(rows, day)
-                    log["data_source"] = "KIS KRX(J) exact-date 15:30 minute close"
-            else:
-                try:
-                    quotes = market.collect_verified_close(rows, day)
-                    is_open = True
-                    log["data_source"] = "KRX market-wide confirmed daily close"
-                except KRXCloseEmpty:
-                    is_open = market.is_open(day)
-                    if is_open:
-                        raise
-            if not is_open:
-                if not args.dry_run:
-                    ledger = ledger or Ledger()
-                    ledger.ensure_branch()
-                    previous, sha = ledger.read(key)
-                    if not previous:
-                        ledger.write(key, {"status": "market_closed", "trade_date": day.isoformat()}, sha)
-                log["status"] = "market_closed"
-                write_log(folder, "run.json", log)
-                print("KRX market closed; skipped")
-                return 0
-            verify_close_quotes(quotes, rows, day)
-            log["prices_verified_at"] = datetime.now(KST).isoformat(timespec="seconds")
-            log["price_verification"] = {"trade_date": day.isoformat(),
-                                         "basis": "15:30 KST 정규장 종가",
-                                         "verified_stocks": sum(q.price is not None and q.shares is not None
-                                                                for q in quotes.values()), "passed": True}
         trend_codes = selected_codes(args.consensus_trend_codes, rows)
         trend_period = period_parameter(args.consensus_trend_period) if args.consensus_trend_period else None
         if trend_codes and (day != now.date() or args.fixture_template_prices):
@@ -266,30 +245,83 @@ def main(argv=None):
         runner_temp = os.getenv("RUNNER_TEMP")
         report_dir = Path(runner_temp) / "valuation-private" if trend_codes and runner_temp else folder
         out = report_dir / f"valuation_{day:%Y%m%d}_{args.slot}.xlsx"
-        if args.fixture_template_prices:
-            summary = build(TEMPLATE, out, day, args.slot, quotes, test=True)
-        else:
-            previous_day, previous = prior_close(market, rows, day)
-            stage = "consensus"
-            if trend_codes:
-                consensus = fetch_consensus(rows, day, trend_codes=trend_codes, trend_period=trend_period)
+        public_target = folder / out.name if report_dir != folder else None
+        consensus_future = None
+        cancel_event = None
+        pool = None
+        try:
+            if args.fixture_template_prices:
+                quotes = fixture_quotes(template, rows)
             else:
-                consensus = fetch_consensus(rows, day)
-            log["consensus_collected_at"] = datetime.now(KST).isoformat(timespec="seconds")
-            stage = "workbook"
-            baseline = folder / ".verified-close-baseline.xlsx"
-            try:
-                build(TEMPLATE, baseline, day, args.slot, quotes)
-                summary = build_expanded(baseline, out, day, quotes, previous_day, previous, consensus)
-                if report_dir != folder:
-                    build_expanded(baseline, folder / out.name, day, quotes, previous_day, previous,
-                                   consensus, include_trends=False)
-            finally:
-                baseline.unlink(missing_ok=True)
+                market = MarketData()
+                if day == now.date():
+                    is_open = market.is_open(day)
+                    if is_open:
+                        cancel_event = threading.Event()
+                        pool = ThreadPoolExecutor(max_workers=1)
+                        consensus_future = pool.submit(
+                            _invoke_consensus, rows, day, trend_codes, trend_period, cancel_event
+                        )
+                        quotes = market.collect_same_day_close(rows, day)
+                        log["data_source"] = "KIS KRX(J) exact-date 15:30 minute close"
+                else:
+                    try:
+                        quotes = market.collect_verified_close(rows, day)
+                        is_open = True
+                        log["data_source"] = "KRX market-wide confirmed daily close"
+                    except KRXCloseEmpty:
+                        is_open = market.is_open(day)
+                        if is_open:
+                            raise
+                if not is_open:
+                    if not args.dry_run:
+                        ledger = ledger or Ledger()
+                        ledger.ensure_branch()
+                        previous, sha = ledger.read(key)
+                        if not previous:
+                            ledger.write(key, {"status": "market_closed", "trade_date": day.isoformat()}, sha)
+                    log["status"] = "market_closed"
+                    write_log(folder, "run.json", log)
+                    print("KRX market closed; skipped")
+                    return 0
+                verify_close_quotes(quotes, rows, day)
+                log["prices_verified_at"] = datetime.now(KST).isoformat(timespec="seconds")
+                log["price_verification"] = {"trade_date": day.isoformat(),
+                                             "basis": "15:30 KST 정규장 종가",
+                                             "verified_stocks": sum(q.price is not None and q.shares is not None
+                                                                    for q in quotes.values()), "passed": True}
+            if args.fixture_template_prices:
+                summary = build(TEMPLATE, out, day, args.slot, quotes, test=True)
+            else:
+                previous_day, previous = prior_close(market, rows, day)
+                stage = "consensus"
+                if consensus_future is not None:
+                    consensus = consensus_future.result()
+                else:
+                    consensus = _invoke_consensus(rows, day, trend_codes, trend_period, None)
+                log["consensus_collected_at"] = datetime.now(KST).isoformat(timespec="seconds")
+                stage = "workbook"
+                if "public_output" in inspect.signature(build_expanded).parameters:
+                    summary = build_expanded(
+                        TEMPLATE, out, day, quotes, previous_day, previous, consensus,
+                        public_output=public_target,
+                    )
+                else:
+                    summary = build_expanded(TEMPLATE, out, day, quotes, previous_day, previous, consensus)
+                    if public_target is not None:
+                        build_expanded(TEMPLATE, public_target, day, quotes, previous_day, previous,
+                                       consensus, include_trends=False)
+        finally:
+            if cancel_event is not None:
+                cancel_event.set()
+            if pool is not None:
+                pool.shutdown(wait=True)
         stage = "workbook"
         if not args.dry_run:
             verify_close_quotes(quotes, rows, day)
             verify_close_file(out, rows, quotes, day)
+            if public_target is not None:
+                verify_close_file(public_target, rows, quotes, day)
         log.update({"status": "validated", "file": out.name, **summary,
                     "checked_at": datetime.now(KST).isoformat(timespec="seconds")})
         if not args.dry_run and not args.test_send:

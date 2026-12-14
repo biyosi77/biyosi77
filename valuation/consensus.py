@@ -1,7 +1,9 @@
 """Read the annual table displayed by FnGuide's public Company Guide."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import re
+import threading
 import time
 from datetime import datetime
 from urllib.parse import urlencode
@@ -16,6 +18,38 @@ ANNUAL_PAGE = BASE + "Consensus"
 ROE_ENDPOINT = BASE + "getSnpFinancial"
 TREND_ENDPOINT = BASE + "getCnsTrend"
 HEADERS = {"User-Agent": "Mozilla/5.0", "Cache-Control": "no-cache"}
+DEFAULT_WORKERS = 4
+DEFAULT_INTERVAL = 0.15
+
+
+class _RateLimiter:
+    def __init__(self, interval: float):
+        self.interval = max(0.0, float(interval))
+        self._lock = threading.Lock()
+        self._next_at = 0.0
+
+    def wait(self, cancel_event=None, abort_event=None) -> bool:
+        if (cancel_event is not None and cancel_event.is_set()) or (
+            abort_event is not None and abort_event.is_set()
+        ):
+            return False
+        if self.interval <= 0:
+            return True
+        with self._lock:
+            now = time.monotonic()
+            scheduled = max(now, self._next_at)
+            self._next_at = scheduled + self.interval
+        delay = scheduled - now
+        if delay > 0:
+            if cancel_event is not None:
+                if cancel_event.wait(delay):
+                    return False
+            else:
+                time.sleep(delay)
+        return not (
+            (cancel_event is not None and cancel_event.is_set())
+            or (abort_event is not None and abort_event.is_set())
+        )
 
 
 def _number(value):
@@ -98,7 +132,7 @@ def _get(session, url, headers=HEADERS):
     return response
 
 
-def read_trend(session, page, code, basis, period, checked, source, *, extra=True):
+def read_trend(session, page, code, basis, period, checked, source, *, extra=True, wait=None):
     periods = available_periods(page)
     period = period or periods[0]
     if period not in periods:
@@ -112,7 +146,11 @@ def read_trend(session, page, code, basis, period, checked, source, *, extra=Tru
             "cmp_cd": code, "consol_typ": basis, "freq_typ": "Y",
             "select_gsym": period, "data_typ": "1",
         })
-        time.sleep(0.6)
+        if wait is not None:
+            if not wait():
+                raise ValueError("FnGuide 추가 결산기 조회 중단")
+        else:
+            time.sleep(0.6)
         headers = {**HEADERS, "Referer": source, "X-Requested-With": "XMLHttpRequest"}
         dataset = _get(session, url, headers).json()["dataset"]
         source = url
@@ -120,34 +158,65 @@ def read_trend(session, page, code, basis, period, checked, source, *, extra=Tru
     return parse_table(dataset, period=period, basis=basis, checked=checked, source=source)
 
 
-def fetch_consensus(codes, day, session=None, *, trend_codes=(), trend_period=None):
+def fetch_consensus(codes, day, session=None, *, trend_codes=(), trend_period=None,
+                    max_workers=DEFAULT_WORKERS, min_interval=DEFAULT_INTERVAL, cancel_event=None):
     """Fetch a new FnGuide snapshot. The report trade date is not a historical cutoff."""
-    session = session or requests.Session()
-    result = {}
-    trend_extra = True
-    for index, code in enumerate(codes):
-        if index:
-            time.sleep(0.6)
+    code_list = list(codes)
+    if not code_list:
+        raise DataError("FnGuide annual consensus unavailable for all stocks")
+    trend_set = set(trend_codes)
+    workers = 1 if session is not None else min(max(1, int(max_workers)), len(code_list))
+    limiter = _RateLimiter(min_interval)
+    abort_event = threading.Event()
+    trend_extra_stop = threading.Event()
+    thread_local = threading.local()
+    created_sessions = []
+    sessions_lock = threading.Lock()
+
+    def _worker_session():
+        if session is not None:
+            return session
+        local = getattr(thread_local, "session", None)
+        if local is None:
+            local = requests.Session()
+            thread_local.session = local
+            with sessions_lock:
+                created_sessions.append(local)
+        return local
+
+    def _fetch_one(code):
+        if abort_event.is_set() or (cancel_event is not None and cancel_event.is_set()):
+            return None
+        if not limiter.wait(cancel_event, abort_event):
+            return None
+        active_session = _worker_session()
         source = ANNUAL_PAGE + "?" + urlencode({"cmp_cd": code})
         item = {"years": {}, "source": source, "checked": "", "reason": ""}
-        result[code] = item
+        page = None
+        basis = None
         try:
-            page = _get(session, source)
+            page = _get(active_session, source)
             item["years"], basis = parse_annual_page(page.text, code)
+        except DataError:
+            abort_event.set()
+            raise
         except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
             item["reason"] = f"FnGuide 연간 표 확인 실패 ({type(exc).__name__})"
         finally:
             item["checked"] = datetime.now(KST).isoformat(timespec="seconds")
 
-        if code in trend_codes:
+        if code in trend_set:
             item["trend_reason"] = "FnGuide 페이지 확인 실패"
             if not item["reason"]:
                 try:
-                    item["trend"] = read_trend(session, page.text, code, basis, trend_period,
-                                               item["checked"], source, extra=trend_extra)
+                    item["trend"] = read_trend(
+                        active_session, page.text, code, basis, trend_period,
+                        item["checked"], source, extra=not trend_extra_stop.is_set(),
+                        wait=lambda: limiter.wait(cancel_event, abort_event),
+                    )
                     item["trend_reason"] = ""
                 except DataError:
-                    trend_extra = False
+                    trend_extra_stop.set()
                     item["trend_reason"] = "FnGuide 추가 결산기 접근 제한"
                 except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError) as exc:
                     item["trend_reason"] = f"시계열 표 확인 실패 ({type(exc).__name__})"
@@ -156,13 +225,17 @@ def fetch_consensus(codes, day, session=None, *, trend_codes=(), trend_period=No
         if not any(v.get(metric) is not None for y, v in years.items() if y > 2025
                    for metric in ("net", "op")):
             item["reason"] = item["reason"] or "연간 이익 컨센서스 없음"
-            continue
-        time.sleep(0.6)
+            return item
+
+        if abort_event.is_set() or (cancel_event is not None and cancel_event.is_set()):
+            return None
+        if not limiter.wait(cancel_event, abort_event):
+            return None
         roe_source = ROE_ENDPOINT + "?" + urlencode({
             "cmp_cd": code, "consol_typ": basis, "freq_typ": "Y",
         })
         try:
-            dataset = _get(session, roe_source).json()["dataset"]
+            dataset = _get(active_session, roe_source).json()["dataset"]
             row = next(row for row in dataset["data"] if row["NAME"].strip() == "ROE")
             header = {column["CD"]: column for column in dataset["header"]}
             for year, (month, key) in _periods(dataset).items():
@@ -171,9 +244,37 @@ def fetch_consensus(codes, day, session=None, *, trend_codes=(), trend_period=No
                     roe = _number(row.get(key))
                     years[year]["roe"] = roe / 100 if roe is not None else None
             item["roe_source"] = roe_source
+        except DataError:
+            abort_event.set()
+            raise
         except (requests.RequestException, ValueError, KeyError, TypeError, StopIteration) as exc:
             item["reason"] = f"FnGuide 연간 ROE 확인 실패 ({type(exc).__name__})"
-    if not any(v.get(metric) is not None for item in result.values()
+        return item
+
+    results = {}
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = [executor.submit(_fetch_one, code) for code in code_list]
+            first_error = None
+            for code, future in zip(code_list, futures):
+                try:
+                    value = future.result()
+                except DataError as exc:
+                    if first_error is None:
+                        first_error = exc
+                else:
+                    if value is not None:
+                        results[code] = value
+            if first_error is not None:
+                raise first_error
+            if cancel_event is not None and cancel_event.is_set():
+                raise DataError("FnGuide consensus collection cancelled")
+    finally:
+        for created in created_sessions:
+            created.close()
+
+    ordered = {code: results[code] for code in code_list if code in results}
+    if not any(v.get(metric) is not None for item in ordered.values()
                for y, v in item["years"].items() if y > 2025 for metric in ("net", "op")):
         raise DataError("FnGuide annual consensus unavailable for all stocks")
-    return result
+    return ordered

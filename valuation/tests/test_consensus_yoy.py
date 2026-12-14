@@ -8,7 +8,8 @@ from valuation.api import Quote
 from valuation.consensus import parse_annual_page
 from valuation.consensus_trend import METRICS, Trend
 from valuation.expanded import REFERENCE, build_expanded
-from valuation.workbook import FIRST
+from valuation.run import verify_close_file
+from valuation.workbook import FIRST, MAIN, RAW, build, records
 from valuation.returns import load_snapshot, DATES, PAIRS, price_return
 
 
@@ -140,3 +141,217 @@ def test_all_yoy_formula_references_follow_stock_code_after_per_sort(tmp_path, t
         else:
             assert f"원자료!{current.coordinate}/원자료!{previous.coordinate}-1" in main_cell.value
             assert actual == pytest.approx(current.value / previous.value - 1)
+
+
+def test_build_expanded_handles_partial_missing_price_and_records_volume_failure_evidence(tmp_path):
+    template = REFERENCE.parent / "valuation_universe_149.xlsx"
+    _, rows = records(template)
+    codes = list(rows)
+    day, prev_day = date(2026, 12, 14), date(2026, 12, 11)
+    quotes = {
+        code: Quote(
+            1000 + i, 1_000_000, "KIS KRX(J) 15:30 분봉; KIS 상장주식수",
+            "15:30 KST 정규장 종가", "2026-12-14T20:00:00+09:00", trade_date=day.isoformat(),
+            volume=10_000 + i, volume_source="KIS KRX(J) inquire-time-itemconclusion output2.acml_vol",
+            volume_basis="2026-12-14 15:30:19 KST 종가 체결",
+            volume_checked_at="2026-12-14T20:00:00+09:00",
+            volume_evidence=f"직전 152900 누적 {9000 + i} + 15:30 분봉 체결량 1000 = 마감 누적 {10_000 + i}",
+        )
+        for i, code in enumerate(codes)
+    }
+    quotes["172670"] = Quote(
+        None, None, "KIS KRX(J) 15:30 분봉; KIS 상장주식수",
+        "", "2026-12-14T20:00:00+09:00", "15:30 KRX 정규장 분봉 미확인", day.isoformat(),
+    )
+    volume_reason = "종가 누적 거래량 증분과 15:30 분봉 체결량 불일치"
+    volume_evidence = "직전 151959 누적 100 → 마감 153005 누적 250 (증분 150 != 15:30 분봉 체결량 120, 15:30 체결 1건)"
+    quotes["327260"] = Quote(
+        30500, 17_987_408, "KIS KRX(J) 15:30 분봉; KIS 상장주식수",
+        "15:30 KST 정규장 종가", "2026-12-14T20:00:00+09:00", trade_date=day.isoformat(),
+        volume=None, volume_source="KIS KRX(J) inquire-time-itemconclusion output2.acml_vol",
+        volume_basis="", volume_checked_at="2026-12-14T20:00:00+09:00",
+        volume_reason=volume_reason, volume_evidence=volume_evidence,
+    )
+    previous = {
+        code: Quote(1000 + i, 1_000_000, "KRX stk_bydd_trd", "15:30 KST 정규장 종가",
+                    "2026-12-14T20:00:00+09:00", trade_date=prev_day.isoformat())
+        for i, code in enumerate(codes)
+    }
+    consensus = {
+        code: {
+            "years": {
+                year: {
+                    "basis": "연결", "month": "12",
+                    "period": f"{year}.12({'A' if year == 2025 else 'E'})",
+                    "net": 100 + i * (year - 2024), "op": (100 + i * (year - 2024)) * 2,
+                    "net_total_yoy": 0.2, "op_yoy": 0.2, "roe": 0.1,
+                }
+                for year in range(2025, 2029)
+            },
+            "source": "FnGuide", "checked": "2026-12-14T20:05:00+09:00", "reason": "",
+        }
+        for i, code in enumerate(codes)
+    }
+    baseline = tmp_path / "baseline.xlsx"
+    out = tmp_path / "valuation_20261214_close.xlsx"
+    build(template, baseline, day, "close", quotes)
+    summary = build_expanded(baseline, out, day, quotes, prev_day, previous, consensus)
+    verify_close_file(out, rows, quotes, day)
+
+    assert summary["successful_prices"] == len(codes) - 1
+    assert summary["missing"] == ["172670"]
+    assert summary["missing_volume"] == ["327260", "172670"]
+    assert summary["volume_verification"]["missing_evidence"] == {"327260": volume_evidence}
+
+    values = load_workbook(out, data_only=True)
+    try:
+        main_sheet, raw_sheet = values[MAIN], values[RAW]
+        main_rows = {str(main_sheet.cell(r, 3).value): r for r in range(FIRST, main_sheet.max_row + 1)}
+        missing_row = main_rows["172670"]
+        assert main_sheet[f"A{missing_row}"].value == "미산출"
+        assert main_sheet[f"E{missing_row}"].value == "미확인"
+        assert main_sheet[f"G{missing_row}"].value == "미확인"
+        assert main_sheet[f"H{missing_row}"].value == "미확인"
+
+        vol_fail_row = main_rows["327260"]
+        assert main_sheet[f"D{vol_fail_row}"].value == "미확인"
+        assert raw_sheet.cell(rows["327260"], 64).value == volume_reason
+        assert raw_sheet.cell(rows["327260"], 65).value == volume_evidence
+    finally:
+        values.close()
+
+
+def test_build_expanded_direct_template_and_public_output(tmp_path):
+    template = REFERENCE.parent / "valuation_universe_149.xlsx"
+    _, rows = records(template)
+    codes = list(rows)
+    day, prev_day = date(2026, 12, 14), date(2026, 12, 11)
+    quotes = {
+        code: Quote(
+            1000 + i, 1_000_000, "KIS KRX(J) 15:30 분봉; KIS 상장주식수",
+            "15:30 KST 정규장 종가", "2026-12-14T20:00:00+09:00", trade_date=day.isoformat(),
+            volume=10_000 + i, volume_source="KIS KRX(J) inquire-time-itemconclusion output2.acml_vol",
+            volume_basis="2026-12-14 15:30:19 KST 종가 체결",
+            volume_checked_at="2026-12-14T20:00:00+09:00",
+            volume_evidence=f"evidence {code}",
+        )
+        for i, code in enumerate(codes)
+    }
+    previous = {
+        code: Quote(1000 + i, 1_000_000, "KRX stk_bydd_trd", "15:30 KST 정규장 종가",
+                    "2026-12-14T20:00:00+09:00", trade_date=prev_day.isoformat())
+        for i, code in enumerate(codes)
+    }
+    consensus = {
+        code: {
+            "years": {
+                year: {
+                    "basis": "연결", "month": "12",
+                    "period": f"{year}.12({'A' if year == 2025 else 'E'})",
+                    "net": 100 + i * (year - 2024), "op": (100 + i * (year - 2024)) * 2,
+                    "net_total_yoy": 0.2, "op_yoy": 0.2, "roe": 0.1,
+                }
+                for year in range(2025, 2029)
+            },
+            "source": "FnGuide", "checked": "2026-12-14T20:05:00+09:00", "reason": "",
+        }
+        for i, code in enumerate(codes)
+    }
+    consensus[codes[0]].update(
+        trend=Trend("2026-12", "연결", "2026-12-11", "2026-12-14T20:05:00+09:00", "FnGuide",
+                    {name: (120, 100, 95, 85, 80) for name, _ in METRICS}),
+        trend_reason="",
+    )
+
+    private_out = tmp_path / "private" / "valuation_20261214_close.xlsx"
+    public_out = tmp_path / "public" / "valuation_20261214_close.xlsx"
+    summary = build_expanded(
+        template, private_out, day, quotes, prev_day, previous, consensus,
+        public_output=public_out,
+    )
+    assert summary["total_stocks"] == 149
+    verify_close_file(private_out, rows, quotes, day)
+    verify_close_file(public_out, rows, quotes, day)
+
+    priv_wb = load_workbook(private_out, data_only=True)
+    pub_wb = load_workbook(public_out, data_only=True)
+    try:
+        assert "컨센서스 시계열" in priv_wb.sheetnames
+        assert priv_wb[MAIN].tables["ValuationTable"].ref == f"A9:AH{len(codes) + 9}"
+        assert "컨센서스 시계열" not in pub_wb.sheetnames
+        assert pub_wb[MAIN].tables["ValuationTable"].ref == f"A9:AG{len(codes) + 9}"
+    finally:
+        priv_wb.close()
+        pub_wb.close()
+
+
+def test_expanded_explicit_schema_formulas_and_conditional_formatting(tmp_path):
+    template = REFERENCE.parent / "valuation_universe_149.xlsx"
+    _, rows = records(template)
+    codes = list(rows)
+    day, prev_day = date(2026, 12, 14), date(2026, 12, 11)
+    quotes = {
+        code: Quote(
+            1000 + i, 1_000_000, "KIS KRX(J) 15:30 분봉; KIS 상장주식수",
+            "15:30 KST 정규장 종가", "2026-12-14T20:00:00+09:00", trade_date=day.isoformat(),
+            volume=10_000 + i, volume_source="KIS KRX(J) inquire-time-itemconclusion output2.acml_vol",
+            volume_basis="2026-12-14 15:30:19 KST 종가 체결",
+            volume_checked_at="2026-12-14T20:00:00+09:00", volume_evidence="ok",
+        )
+        for i, code in enumerate(codes)
+    }
+    previous = {
+        code: Quote(1000 + i, 1_000_000, "KRX stk_bydd_trd", "15:30 KST 정규장 종가",
+                    "2026-12-14T20:00:00+09:00", trade_date=prev_day.isoformat())
+        for i, code in enumerate(codes)
+    }
+    consensus = {
+        code: {
+            "years": {
+                year: {
+                    "basis": "연결", "month": "12",
+                    "period": f"{year}.12({'A' if year == 2025 else 'E'})",
+                    "net": 100 + i * (year - 2024), "op": (100 + i * (year - 2024)) * 2,
+                    "net_total_yoy": 0.2, "op_yoy": 0.2, "roe": 0.1,
+                }
+                for year in range(2025, 2029)
+            },
+            "source": "FnGuide", "checked": "2026-12-14T20:05:00+09:00", "reason": "",
+        }
+        for i, code in enumerate(codes)
+    }
+    consensus[codes[0]].update(
+        trend=Trend("2026-12", "연결", "2026-12-11", "2026-12-14T20:05:00+09:00", "FnGuide",
+                    {name: (120, 100, 95, 85, 80) for name, _ in METRICS}),
+        trend_reason="",
+    )
+
+    out = tmp_path / "valuation_20261214_close.xlsx"
+    build_expanded(template, out, day, quotes, prev_day, previous, consensus)
+
+    wb = load_workbook(out, data_only=False)
+    try:
+        main = wb[MAIN]
+        code10 = str(main["C10"].value)
+        rr10 = rows[code10]
+        assert main["D10"].value == f'=IF(ISNUMBER(원자료!BB{rr10}),원자료!BB{rr10},"미확인")'
+        assert main["E10"].value == f'=IF(ISNUMBER(원자료!I{rr10}),원자료!I{rr10},"미확인")'
+        assert main["F10"].value == f'=IF(ISNUMBER(원자료!AW{rr10}),원자료!AW{rr10},"미확인")'
+        assert main["G10"].value == '=IF(AND(ISNUMBER(E10),ISNUMBER(F10),F10>0),E10/F10-1,"미확인")'
+        assert main["H10"].value == f'=IF(AND(ISNUMBER(E10),ISNUMBER(원자료!J{rr10})),E10*원자료!J{rr10}/100000000,"미확인")'
+        for income_col, multiple_col in (("I", "U"), ("J", "V"), ("K", "W"), ("O", "X"), ("P", "Y"), ("Q", "Z")):
+            assert main[f"{multiple_col}10"].value == (
+                f'=IF(AND(ISNUMBER(H10),ISNUMBER({income_col}10),{income_col}10>0),H10/{income_col}10,"미산출")'
+            )
+
+        cf_ranges = {str(area) for group in main.conditional_formatting for area in group.sqref.ranges}
+        assert cf_ranges == {"G10:G158", "L10:N158", "R10:T158", "E10:AC158"}
+
+        table = main.tables["ValuationTable"]
+        assert table.ref == "A9:AH158"
+        assert len(table.tableColumns) == 34
+        for idx, table_col in enumerate(table.tableColumns, 1):
+            assert table_col.id == idx
+            assert table_col.name == str(main.cell(9, idx).value)
+    finally:
+        wb.close()
