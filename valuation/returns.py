@@ -33,7 +33,7 @@ def load_snapshot():
     return value
 
 
-def append_returns(main, raw, ordered, rows, cache, *, snapshot=None):
+def append_returns(main, raw, ordered, rows, cache, *, snapshot=None, day=None, quotes=None):
     snapshot = snapshot if snapshot is not None else load_snapshot()
     last = 9 + len(ordered)
     raw_headers = [d + " KRX 종가" for d in DATES] + [
@@ -43,6 +43,7 @@ def append_returns(main, raw, ordered, rows, cache, *, snapshot=None):
         cell._style = copy(raw["BM9"]._style)
         raw.column_dimensions[cell.column_letter].width = 30
         raw.tables["SourceTable"].tableColumns.append(TableColumn(id=col, name=header))
+    use_trade_close = day is not None and quotes is not None
     expected = {}
     for code in ordered:
         rr = rows[code]
@@ -59,8 +60,36 @@ def append_returns(main, raw, ordered, rows, cache, *, snapshot=None):
             "기준 종가 미확인: " + reason if reason else "",
         ), 70):
             raw.cell(rr, col, value)._style = copy(raw.cell(rr, 65)._style)
-        expected[code] = [price_return(prices[a], prices[b]) for a, b in PAIRS]
-    main["AD6"] = "고정 기준일: 2026년 KRX 종가"
+        if use_trade_close:
+            close_price = quotes[code].price if code in quotes else None
+            expected[code] = [
+                price_return(prices[0], prices[1]),
+                price_return(prices[0], prices[2]),
+                price_return(prices[2], close_price),
+                price_return(prices[0], close_price),
+            ]
+        else:
+            expected[code] = [price_return(prices[a], prices[b]) for a, b in PAIRS]
+    if use_trade_close:
+        mmdd = day.strftime("%m/%d")
+        headers = (
+            HEADERS[0],
+            HEADERS[1],
+            f"10/06→{mmdd}\n종가 수익률",
+            f"07/30→{mmdd}\n종가 수익률",
+        )
+        main["AD6"] = f"고정 기준일(2026년 KRX 종가) · AF·AG는 {day.isoformat()} 종가"
+        specs = (
+            ("BN", "BO"),
+            ("BN", "BP"),
+            ("BP", "I"),
+            ("BN", "I"),
+        )
+    else:
+        headers = HEADERS
+        main["AD6"] = "고정 기준일: 2026년 KRX 종가"
+        raw_letters = ("BN", "BO", "BP", "BQ")
+        specs = tuple((raw_letters[a], raw_letters[b]) for a, b in PAIRS)
     main["AD7"] = "종가 수익률 = 종료일 / 시작일 − 1"
     main.merge_cells("AD6:AG6")
     main.merge_cells("AD7:AG7")
@@ -69,8 +98,7 @@ def append_returns(main, raw, ordered, rows, cache, *, snapshot=None):
     main.merge_cells("AD8:AG8")
     main["AD8"] = "기간 수익률 · %"
     main["AD8"]._style = copy(main["AA8"]._style)
-    raw_letters = ("BN", "BO", "BP", "BQ")
-    for col, header in enumerate(HEADERS, 30):
+    for col, header in enumerate(headers, 30):
         cell = main.cell(9, col, header)
         cell._style = copy(main["AC9"]._style)
         cell.fill = PatternFill("solid", fgColor="305F68")
@@ -79,9 +107,9 @@ def append_returns(main, raw, ordered, rows, cache, *, snapshot=None):
         main.tables["ValuationTable"].tableColumns.append(TableColumn(id=col, name=header))
     for row, code in enumerate(ordered, 10):
         rr = rows[code]
-        for offset, (a, b) in enumerate(PAIRS):
+        for offset, (start_col, end_col) in enumerate(specs):
             col = 30 + offset
-            start, end = f"원자료!{raw_letters[a]}{rr}", f"원자료!{raw_letters[b]}{rr}"
+            start, end = f"원자료!{start_col}{rr}", f"원자료!{end_col}{rr}"
             cell = main.cell(row, col)
             cell._style = copy(main.cell(row, 29)._style)
             cell.number_format = "0.00%;-0.00%;0.00%"

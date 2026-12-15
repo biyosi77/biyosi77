@@ -37,6 +37,62 @@ COL_PER_26 = 21
 COL_POR_26 = 24
 COL_ROE_26 = 27
 MAIN_YOY_COLS = {"net": COL_NET_YOY, "op": COL_OP_YOY}
+YOY_STATUSES = ("흑자전환", "적자전환", "적자지속", "손익분기")
+
+
+def yoy_delta(y26, y27):
+    is_num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
+    if is_num(y26) and is_num(y27):
+        return (y27 - y26) * 100
+    if y26 in (None, "", "미확인") or y27 in (None, "", "미확인"):
+        return "미확인"
+    if y26 in YOY_STATUSES and y27 in YOY_STATUSES:
+        return f"26E {y26} / 27E {y27}"
+    if y26 in YOY_STATUSES and is_num(y27):
+        return f"26E {y26}"
+    if is_num(y26) and y27 in YOY_STATUSES:
+        return f"27E {y27}"
+    return "미확인"
+
+
+def yoy_delta_formula(col_26, col_27, row):
+    a, b = f"{col_26}{row}", f"{col_27}{row}"
+    return (
+        f'=IF(AND(ISNUMBER({a}),ISNUMBER({b})),({b}-{a})*100,'
+        f'IF(OR({a}="",{a}="미확인",{b}="",{b}="미확인"),"미확인",'
+        f'IF(AND(NOT(ISNUMBER({a})),NOT(ISNUMBER({b}))),"26E "&{a}&" / 27E "&{b},'
+        f'IF(NOT(ISNUMBER({a})),"26E "&{a},"27E "&{b}))))'
+    )
+
+
+def _append_yoy_deltas(main, ordered, cache):
+    last = FIRST + len(ordered) - 1
+    main.merge_cells("AH8:AI8")
+    main["AH8"] = "YoY 델타 · %p"
+    main["AH8"]._style = copy(main["AD8"]._style)
+    headers = ((34, "AH", "영업이익\nYoY 델타", "R", "S"), (35, "AI", "순이익\nYoY 델타", "L", "M"))
+    table = main.tables["ValuationTable"]
+    for col, letter, header, _, _ in headers:
+        cell = main.cell(9, col, header)
+        cell._style = copy(main["AG9"]._style)
+        main.column_dimensions[letter].width = 20
+        table.tableColumns.append(TableColumn(id=col, name=header))
+    table.ref = f"A9:AI{last}"
+    if table.autoFilter is not None:
+        table.autoFilter.ref = table.ref
+    expected = {}
+    for row, code in enumerate(ordered, FIRST):
+        row_deltas = []
+        for col, letter, _, c26, c27 in headers:
+            cell = main.cell(row, col)
+            cell._style = copy(main.cell(row, 33)._style)
+            cell.number_format = '#,##0.00"%p";-#,##0.00"%p";0.00"%p"'
+            cell.value = yoy_delta_formula(c26, c27, row)
+            val = yoy_delta(cache[f"{c26}{row}"], cache[f"{c27}{row}"])
+            cache[f"{letter}{row}"] = val
+            row_deltas.append(val)
+        expected[code] = tuple(row_deltas)
+    return expected
 
 
 def comparable_periods(previous, current):
@@ -354,7 +410,8 @@ def build_expanded(old_file, output, day, quotes, previous_day, previous, consen
                 audit_cache[f"K{index}"] = report_value
                 audit_cache[f"L{index}"] = recalc
                 index += 1
-    return_values = append_returns(main, raw, ordered, codes, cache)
+    return_values = append_returns(main, raw, ordered, codes, cache, day=day, quotes=quotes)
+    delta_values = _append_yoy_deltas(main, ordered, cache)
     audit["A2"]=f"{len(codes)}종목 · {len(codes) * 6}항목 | {day.isoformat()} 기준"
     from openpyxl.workbook.properties import CalcProperties
     book.calculation = CalcProperties(fullCalcOnLoad=True)
@@ -405,6 +462,9 @@ def build_expanded(old_file, output, day, quotes, previous_day, previous, consen
             if any(not same_yoy(check[MAIN].cell(row, 30 + i).value, value)
                    for i, value in enumerate(return_values[code])):
                 raise DataError("saved fixed-date return mismatch")
+            if any(not same_yoy(check[MAIN].cell(row, 34 + i).value, value, tolerance=1e-8)
+                   for i, value in enumerate(delta_values[code])):
+                raise DataError("saved YoY delta mismatch")
     finally:
         check.close()
     if public_output is not None:

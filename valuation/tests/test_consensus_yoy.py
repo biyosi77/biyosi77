@@ -7,7 +7,7 @@ from openpyxl import load_workbook
 from valuation.api import Quote
 from valuation.consensus import parse_annual_page
 from valuation.consensus_trend import METRICS, Trend
-from valuation.expanded import REFERENCE, build_expanded
+from valuation.expanded import REFERENCE, build_expanded, yoy_delta
 from valuation.run import verify_close_file
 from valuation.workbook import FIRST, MAIN, RAW, build, records
 from valuation.returns import load_snapshot, DATES, PAIRS, price_return
@@ -87,7 +87,7 @@ def test_all_yoy_formula_references_follow_stock_code_after_per_sort(tmp_path, t
         assert summary["consensus_trend"] == {"selected": 2, "verified": 1}
         trend = values["컨센서스 시계열"]
         for code, label, metric in ((codes[0], "+20.00%", "영업이익"), (codes[2], "미확인", "미확인")):
-            cell = main_values[f"AH{rows[code]}"]
+            cell = main_values[f"AJ{rows[code]}"]
             assert cell.value == f"컨센서스 변화 {label}"
             sheet_name, target = cell.hyperlink.location.split("!")
             assert sheet_name == "'컨센서스 시계열'"
@@ -97,7 +97,7 @@ def test_all_yoy_formula_references_follow_stock_code_after_per_sort(tmp_path, t
             assert trend.cell(detail_row, 7).value == metric
             if code == codes[0]:
                 assert trend.cell(detail_row, 14).value == 20
-        assert main_values[f"AH{rows[codes[1]]}"].value is None
+        assert main_values[f"AJ{rows[codes[1]]}"].value is None
     for code, row in rows.items():
         raw_row = codes.index(code) + FIRST
         assert main_values.cell(row, 4).value == quotes[code].volume
@@ -106,17 +106,29 @@ def test_all_yoy_formula_references_follow_stock_code_after_per_sort(tmp_path, t
         assert raw.cell(raw_row, 65).value == f"evidence {code}"
     assert raw.tables["SourceTable"].ref == f"A9:BU{len(codes) + 9}"
     assert len(raw.tables["SourceTable"].tableColumns) == 73
-    last_column = "AH" if include_trend else "AG"
+    last_column = "AJ" if include_trend else "AI"
     assert main.tables["ValuationTable"].ref == f"A9:{last_column}{len(codes) + 9}"
     snapshot = load_snapshot()
     for code, row in rows.items():
         source_row = codes.index(code) + FIRST
         prices = [snapshot["days"][d][code]["close"] for d in DATES]
-        for offset, (a, b) in enumerate(PAIRS):
+        expected_pairs = (
+            ("BN", "BO", price_return(prices[0], prices[1])),
+            ("BN", "BP", price_return(prices[0], prices[2])),
+            ("BP", "I", price_return(prices[2], quotes[code].price)),
+            ("BN", "I", price_return(prices[0], quotes[code].price)),
+        )
+        for offset, (start_col, end_col, expected_ret) in enumerate(expected_pairs):
             col = 30 + offset
-            assert main_values.cell(row, col).value == pytest.approx(price_return(prices[a], prices[b]))
-            assert f"원자료!{('BN','BO','BP','BQ')[a]}{source_row}" in main.cell(row, col).value
-            assert f"원자료!{('BN','BO','BP','BQ')[b]}{source_row}" in main.cell(row, col).value
+            assert main_values.cell(row, col).value == pytest.approx(expected_ret)
+            assert f"원자료!{start_col}{source_row}" in main.cell(row, col).value
+            assert f"원자료!{end_col}{source_row}" in main.cell(row, col).value
+        assert main_values[f"AH{row}"].value == pytest.approx(
+            (main_values[f"S{row}"].value - main_values[f"R{row}"].value) * 100
+        )
+        assert main_values[f"AI{row}"].value == pytest.approx(
+            (main_values[f"M{row}"].value - main_values[f"L{row}"].value) * 100
+        )
     assert audit.max_row == 6 + len(codes) * 6
     assert all(area.max_row == len(codes) + 9 for group in main.conditional_formatting
                for area in group.sqref.ranges)
@@ -277,9 +289,9 @@ def test_build_expanded_direct_template_and_public_output(tmp_path):
     pub_wb = load_workbook(public_out, data_only=True)
     try:
         assert "컨센서스 시계열" in priv_wb.sheetnames
-        assert priv_wb[MAIN].tables["ValuationTable"].ref == f"A9:AH{len(codes) + 9}"
+        assert priv_wb[MAIN].tables["ValuationTable"].ref == f"A9:AJ{len(codes) + 9}"
         assert "컨센서스 시계열" not in pub_wb.sheetnames
-        assert pub_wb[MAIN].tables["ValuationTable"].ref == f"A9:AG{len(codes) + 9}"
+        assert pub_wb[MAIN].tables["ValuationTable"].ref == f"A9:AI{len(codes) + 9}"
     finally:
         priv_wb.close()
         pub_wb.close()
@@ -348,10 +360,89 @@ def test_expanded_explicit_schema_formulas_and_conditional_formatting(tmp_path):
         assert cf_ranges == {"G10:G158", "L10:N158", "R10:T158", "E10:AC158"}
 
         table = main.tables["ValuationTable"]
-        assert table.ref == "A9:AH158"
-        assert len(table.tableColumns) == 34
+        assert table.ref == "A9:AJ158"
+        assert len(table.tableColumns) == 36
         for idx, table_col in enumerate(table.tableColumns, 1):
             assert table_col.id == idx
             assert table_col.name == str(main.cell(9, idx).value)
+        assert "(S10-R10)*100" in main["AH10"].value
+        assert "(M10-L10)*100" in main["AI10"].value
+        trend_row = next(r for r in range(FIRST, main.max_row + 1) if str(main.cell(r, 3).value) == codes[0])
+        assert main[f"AJ{trend_row}"].hyperlink is not None
+        assert main["AF9"].value == "10/06→12/14\n종가 수익률"
+        assert main["AG9"].value == "07/30→12/14\n종가 수익률"
+    finally:
+        wb.close()
+
+
+def test_yoy_delta_calculations_and_status_preservation(tmp_path):
+    assert yoy_delta(0.20, 0.35) == pytest.approx(15.0)
+    assert yoy_delta("미확인", 0.35) == "미확인"
+    assert yoy_delta(0.20, "") == "미확인"
+    assert yoy_delta(None, 0.20) == "미확인"
+    assert yoy_delta("흑자전환", 0.25) == "26E 흑자전환"
+    assert yoy_delta(0.25, "적자전환") == "27E 적자전환"
+    assert yoy_delta("적자지속", "흑자전환") == "26E 적자지속 / 27E 흑자전환"
+    assert yoy_delta("손익분기", 0.1) == "26E 손익분기"
+    for status in ("흑자전환", "적자전환", "적자지속", "손익분기"):
+        res = yoy_delta(status, 0.1)
+        assert isinstance(res, str) and res != 1
+
+    template = REFERENCE.parent / "valuation_universe_149.xlsx"
+    _, rows = records(template)
+    codes = list(rows)
+    day, prev_day = date(2026, 12, 14), date(2026, 12, 11)
+    quotes = {
+        code: Quote(
+            1000 + i, 1_000_000, "KIS KRX(J) 15:30 분봉; KIS 상장주식수",
+            "15:30 KST 정규장 종가", "2026-12-14T20:00:00+09:00", trade_date=day.isoformat(),
+            volume=10_000 + i, volume_source="KIS KRX(J) inquire-time-itemconclusion output2.acml_vol",
+            volume_basis="2026-12-14 15:30:19 KST 종가 체결",
+            volume_checked_at="2026-12-14T20:00:00+09:00", volume_evidence="ok",
+        )
+        for i, code in enumerate(codes)
+    }
+    previous = {
+        code: Quote(1000 + i, 1_000_000, "KRX stk_bydd_trd", "15:30 KST 정규장 종가",
+                    "2026-12-14T20:00:00+09:00", trade_date=prev_day.isoformat())
+        for i, code in enumerate(codes)
+    }
+    consensus = {
+        code: {
+            "years": {
+                y: {
+                    "basis": "연결", "month": "12",
+                    "period": f"{y}.12({'A' if y == 2025 else 'E'})",
+                    "net": 100.0, "op": 200.0,
+                    "net_total_yoy": 0.20 if y == 2026 else 0.35,
+                    "op_yoy": 0.20 if y == 2026 else 0.35,
+                    "roe": 0.1,
+                }
+                for y in range(2025, 2029)
+            },
+            "source": "FnGuide", "checked": "2026-12-14T20:05:00+09:00", "reason": "",
+        }
+        for code in codes
+    }
+    # Inject special status / missing cases
+    c_turn, c_both, c_miss = codes[0], codes[1], codes[2]
+    consensus[c_turn]["years"][2026].update({"op": 10.0, "op_yoy": "흑자전환", "net": -5.0})
+    consensus[c_turn]["years"][2027].update({"op": 12.5, "op_yoy": 0.25, "net": 10.0})
+    consensus[c_both]["years"][2026].update({"op": -20.0, "op_yoy": "적자지속"})
+    consensus[c_both]["years"][2027].update({"op": 30.0, "op_yoy": "흑자전환"})
+    consensus[c_miss]["years"][2026].update({"op": None, "op_yoy": None})
+
+    out = tmp_path / "yoy_delta.xlsx"
+    build_expanded(template, out, day, quotes, prev_day, previous, consensus)
+    wb = load_workbook(out, data_only=True)
+    try:
+        main = wb[MAIN]
+        main_rows = {str(main.cell(r, 3).value): r for r in range(FIRST, main.max_row + 1)}
+        assert main[f"AH{main_rows[c_turn]}"].value == "26E 흑자전환"
+        assert main[f"AI{main_rows[c_turn]}"].value == "26E 적자전환 / 27E 흑자전환"
+        assert main[f"AH{main_rows[c_both]}"].value == "26E 적자지속 / 27E 흑자전환"
+        assert main[f"AH{main_rows[c_miss]}"].value == "미확인"
+        assert main[f"AH{main_rows[codes[3]]}"].value == pytest.approx(15.0)
+        assert main[f"AI{main_rows[codes[3]]}"].value == pytest.approx(0.0)
     finally:
         wb.close()
