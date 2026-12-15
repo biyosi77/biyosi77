@@ -11,6 +11,7 @@ function environment({ timestamp = '2026-12-11 5 2000', ledger = 404,
   const values = new Map([['VALUATION_GITHUB_TOKEN', token]]);
   const calls = [];
   const triggers = [];
+  let dispatchIndex = 0;
   const response = (code, content) => ({
     getResponseCode: () => code,
     getContentText: () => JSON.stringify(content),
@@ -24,6 +25,7 @@ function environment({ timestamp = '2026-12-11 5 2000', ledger = 404,
     PropertiesService: { getScriptProperties: () => ({
       getProperty: (key) => values.get(key),
       setProperty: (key, value) => values.set(key, value),
+      deleteProperty: (key) => values.delete(key),
     }) },
     LockService: { getScriptLock: () => ({ tryLock: () => true, releaseLock() {} }) },
     ScriptApp: {
@@ -39,8 +41,11 @@ function environment({ timestamp = '2026-12-11 5 2000', ledger = 404,
       if (url.includes('/contents/')) return response(ledger);
       if (url.endsWith('/valuation.yml')) return response(200, { state: 'active' });
       if (url.endsWith('/dispatches')) {
-        if (dispatch === 'lost') throw new Error('simulated lost response');
-        return response(dispatch);
+        const next = Array.isArray(dispatch)
+          ? dispatch[Math.min(dispatchIndex++, dispatch.length - 1)]
+          : dispatch;
+        if (next === 'lost') throw new Error('simulated lost response');
+        return response(next);
       }
       assert.match(url, /\/runs\?branch=main&per_page=100&created=/);
       assert.match(decodeURIComponent(url), /created=>=2026-12-10T15:00:00Z$/);
@@ -49,7 +54,13 @@ function environment({ timestamp = '2026-12-11 5 2000', ledger = 404,
     } },
   });
   vm.runInContext(source, context);
-  return { calls, triggers, run: context.dispatchValuationClose, install: context.installValuationTrigger };
+  return {
+    calls,
+    triggers,
+    run: context.dispatchValuationClose,
+    install: context.installValuationTrigger,
+    clearLock: context.clearValuationDispatchLock,
+  };
 }
 
 test('weekends and times outside the dispatch window make no GitHub requests', () => {
@@ -112,4 +123,27 @@ test('install registers a single timer after checking the workflow connection', 
   assert.equal(env.triggers.length, 1);
   assert.equal(env.triggers[0].minutes, 5);
   assert.throws(environment({ token: '' }).install, /VALUATION_GITHUB_TOKEN/);
+});
+
+test('a retryable HTTP 503 dispatch error clears the attempt lock for the next trigger', () => {
+  const env = environment({ dispatch: [503, 204] });
+  assert.throws(env.run, /dispatch failed: HTTP 503/);
+  assert.equal(env.run(), 'requested');
+  assert.equal(env.run(), 'already_requested');
+  assert.equal(env.calls.filter(({ options }) => options.method === 'post').length, 2);
+});
+
+test('a non-retryable HTTP 422 dispatch error keeps the attempt lock', () => {
+  const env = environment({ dispatch: 422 });
+  assert.throws(env.run, /dispatch failed: HTTP 422/);
+  assert.equal(env.run(), 'already_requested');
+  assert.equal(env.calls.filter(({ options }) => options.method === 'post').length, 1);
+});
+
+test('clearValuationDispatchLock resets the daily dispatch lock', () => {
+  const env = environment({ dispatch: 204 });
+  assert.equal(env.run(), 'requested');
+  assert.equal(env.run(), 'already_requested');
+  env.clearLock();
+  assert.equal(env.run(), 'requested');
 });

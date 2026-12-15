@@ -3,6 +3,12 @@ const VALUATION_TIME_ZONE = 'Asia/Seoul';
 const VALUATION_WORKFLOWS = ['valuation.yml', 'valuation-recovery.yml'];
 const VALUATION_TOKEN_PROPERTY = 'VALUATION_GITHUB_TOKEN';
 const VALUATION_ATTEMPT_PROPERTY = 'VALUATION_LAST_DISPATCH_DATE';
+const VALUATION_RETRYABLE_STATUSES = [429, 500, 502, 503, 504];
+
+function clearValuationDispatchLock() {
+  PropertiesService.getScriptProperties().deleteProperty(VALUATION_ATTEMPT_PROPERTY);
+  console.info('Cleared ' + VALUATION_ATTEMPT_PROPERTY + '.');
+}
 
 function installValuationTrigger() {
   checkValuationConnection();
@@ -50,7 +56,12 @@ function dispatchValuationClose() {
       },
     });
     const code = response.getResponseCode();
-    if (code !== 200 && code !== 204) throw new Error('GitHub valuation dispatch failed: HTTP ' + code);
+    if (code !== 200 && code !== 204) {
+      if (VALUATION_RETRYABLE_STATUSES.includes(code)) {
+        properties.deleteProperty(VALUATION_ATTEMPT_PROPERTY);
+      }
+      throw new Error('GitHub valuation dispatch failed: HTTP ' + code);
+    }
     console.info('GitHub valuation dispatch accepted for ' + day);
     return 'requested';
   } finally {
@@ -71,16 +82,23 @@ function valuationHasLedgerRecord_(token, day) {
 function valuationIsActive_(token, workflow, day) {
   const kstMidnight = new Date(day + 'T00:00:00+09:00').toISOString().slice(0, 19) + 'Z';
   const created = encodeURIComponent('>=' + kstMidnight);
-  const response = valuationRequest_(
-    token, '/actions/workflows/' + workflow + '/runs?branch=main&per_page=100&created=' + created);
-  if (response.getResponseCode() !== 200) {
-    throw new Error('GitHub valuation run check failed: HTTP ' + response.getResponseCode());
+  const basePath = '/actions/workflows/' + workflow + '/runs?branch=main&per_page=100&created=' + created;
+  let seen = 0;
+  for (let page = 1; page <= 3; page++) {
+    const path = page === 1 ? basePath : basePath + '&page=' + page;
+    const response = valuationRequest_(token, path);
+    if (response.getResponseCode() !== 200) {
+      throw new Error('GitHub valuation run check failed: HTTP ' + response.getResponseCode());
+    }
+    const body = JSON.parse(response.getContentText());
+    if (!Array.isArray(body.workflow_runs)) {
+      throw new Error('GitHub valuation run list was incomplete');
+    }
+    if (body.workflow_runs.some((run) => run.status !== 'completed')) return true;
+    seen += body.workflow_runs.length;
+    if (body.workflow_runs.length === 0 || seen >= body.total_count) return false;
   }
-  const body = JSON.parse(response.getContentText());
-  if (!Array.isArray(body.workflow_runs) || body.total_count > body.workflow_runs.length) {
-    throw new Error('GitHub valuation run list was incomplete');
-  }
-  return body.workflow_runs.some((run) => run.status !== 'completed');
+  throw new Error('GitHub valuation run list was incomplete');
 }
 
 function valuationToken_(properties) {

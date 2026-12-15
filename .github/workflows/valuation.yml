@@ -78,7 +78,9 @@ jobs:
       - name: Core tests
         id: tests
         if: github.event_name == 'workflow_dispatch' && inputs.dispatch_source != 'apps_script'
-        run: python -m pytest valuation/tests -q
+        run: |
+          python -m pytest valuation/tests -q
+          node --test valuation/apps_script/dispatch.test.cjs
       - name: Build, validate, and optionally send
         id: report
         run: python -m valuation.run

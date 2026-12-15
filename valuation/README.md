@@ -74,7 +74,7 @@ KRX Open API의 당일 일별매매정보는 2026-10-30 23:18 KST에도 비어 �
 2. [GitHub 세분화된 토큰](https://github.com/settings/personal-access-tokens/new)을 이 저장소로 제한해 만들고 저장소 권한의 **Actions: Read and write**를 선택합니다. Apps Script **프로젝트 설정 → 스크립트 속성**에서 `VALUATION_GITHUB_TOKEN`으로 등록합니다. KIS, KRX, 텔레그램 토큰은 기존 GitHub Secrets에서 사용합니다.
 3. 편집기에서 `checkValuationConnection`을 실행해 GitHub 워크플로 조회를 확인하고, `installValuationTrigger`를 한 번 실행해 트리거를 등록합니다. 첫 실행의 Google 권한 확인은 계정 소유자가 진행합니다.
 
-트리거는 5분 간격으로 동작하며, 평일 **20:00 이상 20:30 미만 KST**에만 GitHub에 접근합니다. 전송 원장이 있거나 기본·복구 워크플로가 진행 중이면 실행을 요청하지 않습니다. GitHub가 요청을 받았는지 불명확한 경우를 포함해 Apps Script의 실행 요청은 날짜당 최대 한 번입니다. 당일·다음 날 재시도는 GitHub 복구 워크플로가 담당합니다. Apps Script에서 실행 요청을 접수해도 실제 시작은 GitHub 러너 상태에 따라 달라집니다. [Apps Script 시간 트리거](https://developers.google.com/apps-script/reference/script/clock-trigger-builder#everyMinutes(Integer)) · [GitHub 실행 요청 API](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event)
+트리거는 5분 간격으로 동작하며, 평일 **20:00 이상 20:30 미만 KST**에만 GitHub에 접근합니다. 전송 원장이 있거나 기본·복구 워크플로가 진행 중이면 실행을 요청하지 않습니다. POST 응답이 유실돼 GitHub 접수 여부가 불명확한 경우에는 중복 방지를 위해 당일 재요청하지 않으며, GitHub가 명확한 일시 오류(HTTP 429·5xx)를 반환해 요청이 접수되지 않은 경우에만 당일 잠금(`VALUATION_LAST_DISPATCH_DATE`)을 해제해 다음 5분 트리거에서 재시도합니다. 수동으로 당일 잠금을 초기화해야 할 때는 편집기에서 `clearValuationDispatchLock`을 실행할 수 있고, `Code.gs`를 수정한 뒤에는 반드시 Google Apps Script 편집기에도 동일하게 복사·저장해야 실제 트리거에 반영됩니다. 당일·다음 날 재시도는 GitHub 복구 워크플로가 담당합니다. Apps Script에서 실행 요청을 접수해도 실제 시작은 GitHub 러너 상태에 따라 달라집니다. [Apps Script 시간 트리거](https://developers.google.com/apps-script/reference/script/clock-trigger-builder#everyMinutes(Integer)) · [GitHub 실행 요청 API](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event)
 
 ## 조회 및 실패 처리
 
