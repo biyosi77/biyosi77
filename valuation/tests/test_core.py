@@ -947,3 +947,117 @@ def test_historical_source_auto_falls_back_to_kis_and_kis_mode_skips_krx(monkeyp
     log_auto = json.loads((out_auto / "run.json").read_text(encoding="utf-8"))
     assert log_auto["status"] == "validated"
     assert log_auto["data_source"] == "KIS KRX(J) historical exact-date 15:30 minute close (KRX error fallback)"
+
+
+def test_data_go_kr_close_collection_and_auto_fallback(monkeypatch, tmp_path):
+    import valuation.run as run
+    from valuation.expanded import prior_close
+    from valuation.run import verify_close_quotes
+
+    day = date(2026, 12, 14)
+    client = MarketData.__new__(MarketData)
+    client.data_go_kr_key = "decoded-key"
+    requests_seen = []
+
+    def fake_request(method, url, *, headers=None, params=None, json=None):
+        requests_seen.append((method, url, params))
+        if params["pageNo"] == 1:
+            return {
+                "response": {
+                    "header": {"resultCode": "00", "resultMsg": "NORMAL SERVICE."},
+                    "body": {
+                        "numOfRows": 3000, "pageNo": 1, "totalCount": 3,
+                        "items": {"item": [
+                            {"basDt": "20261214", "srtnCd": "A005930", "mrktCtg": "KOSPI",
+                             "clpr": "225000", "lstgStCnt": "5846278608"},
+                            {"basDt": "20261214", "srtnCd": "999999", "mrktCtg": "KONEX",
+                             "clpr": "1000", "lstgStCnt": "1000"},
+                        ]},
+                    },
+                }
+            }
+        return {
+            "response": {
+                "header": {"resultCode": "00", "resultMsg": "NORMAL SERVICE."},
+                "body": {
+                    "numOfRows": 3000, "pageNo": 2, "totalCount": 3,
+                    "items": {"item": {
+                        "basDt": "20261214", "srtnCd": "000660", "mrktCtg": "KOSDAQ",
+                        "clpr": "198000", "lstgStcnt": "728002365",
+                    }},
+                },
+            }
+        }
+
+    client._request = fake_request
+    quotes = client.collect_data_go_kr_close(["005930", "000660"], day)
+    verify_close_quotes(quotes, ["005930", "000660"], day)
+    assert quotes["005930"].price == 225000 and quotes["005930"].shares == 5846278608
+    assert quotes["000660"].price == 198000 and quotes["000660"].shares == 728002365
+    assert quotes["005930"].source == "공공데이터포털 getStockPriceInfo"
+    assert len(requests_seen) == 2
+
+    # Chain: KRX error -> data.go.kr success; and KRX error + data.go.kr empty -> KIS fallback
+    class ChainMarket:
+        krx_key = "krx"
+        data_go_kr_key = "dgk"
+        def __init__(self, dgk_empty=False):
+            self.dgk_empty = dgk_empty
+            self.calls = []
+
+        def is_open(self, d):
+            return d.weekday() < 5
+
+        def collect_verified_close(self, codes, d):
+            self.calls.append("krx")
+            raise DataError("KRX timeout")
+
+        def collect_data_go_kr_close(self, codes, d):
+            self.calls.append("data_go_kr")
+            if self.dgk_empty:
+                raise KRXCloseEmpty("not yet published")
+            return {c: Quote(10000, 1_000_000, "공공데이터포털 getStockPriceInfo",
+                              "15:30 KST 정규장 종가", "test", trade_date=d.isoformat()) for c in codes}
+
+        def collect_kis_historical_close(self, codes, d, *, include_shares=True):
+            self.calls.append("kis")
+            return {c: Quote(10000, 1_000_000 if include_shares else None,
+                              "KIS KRX(J) 15:30 분봉; KIS 상장주식수", "15:30 KST 정규장 종가",
+                              "test", "" if include_shares else "생략", d.isoformat()) for c in codes}
+
+    monkeypatch.setenv("VALUATION_HISTORICAL_SOURCE", "auto")
+    m1 = ChainMarket(dgk_empty=False)
+    prior_close(m1, ["005930"], date(2026, 12, 15))
+    assert m1.calls == ["krx", "data_go_kr"]
+
+    m2 = ChainMarket(dgk_empty=True)
+    prior_close(m2, ["005930"], date(2026, 12, 15))
+    assert m2.calls == ["krx", "data_go_kr", "kis"]
+
+    # run.main() auto fallback to data.go.kr
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 15, 14, 0, 0, tzinfo=tz)
+
+    monkeypatch.setattr(run, "datetime", FrozenDateTime)
+    monkeypatch.setattr(run, "MarketData", lambda: ChainMarket(dgk_empty=False))
+    monkeypatch.setattr(run, "fetch_consensus", lambda rows, d: {
+        c: {"years": {y: {"basis": "연결", "month": "12",
+                          "period": f"{y}.12({'A' if y == 2025 else 'E'})",
+                          "net": 100.0, "op": 200.0, "net_total_yoy": 0.1, "op_yoy": 0.1, "roe": 0.1}
+                      for y in range(2025, 2029)},
+            "source": "FnGuide", "checked": "test", "reason": ""} for c in rows
+    })
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+    monkeypatch.setenv("TRADE_DATE", "2026-12-14")
+    monkeypatch.setenv("DISPATCH_SOURCE", "manual")
+    monkeypatch.setenv("SLOT", "close")
+    monkeypatch.setenv("DRY_RUN", "true")
+    monkeypatch.delenv("VALUATION_CONSENSUS_TREND_CODES", raising=False)
+
+    out_dgk = tmp_path / "auto_dgk"
+    assert run.main(["--output-dir", str(out_dgk)]) == 0
+    log_dgk = json.loads((out_dgk / "run.json").read_text(encoding="utf-8"))
+    assert log_dgk["status"] == "validated"
+    assert log_dgk["data_source"] == "data.go.kr confirmed daily close (KRX fallback)"

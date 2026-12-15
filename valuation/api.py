@@ -6,6 +6,7 @@ import re
 import time
 from dataclasses import dataclass
 from datetime import date, datetime, time as clock_time, timedelta
+from urllib.parse import unquote
 from zoneinfo import ZoneInfo
 
 import requests
@@ -13,6 +14,7 @@ import requests
 KST = ZoneInfo("Asia/Seoul")
 KIS = "https://openapi.koreainvestment.com:9443"
 KRX = "https://data-dbg.krx.co.kr/svc/apis/sto"
+DATA_GO_KR = "https://apis.data.go.kr/1160100/service/GetStockSecuritiesInfoService/getStockPriceInfo"
 KIS_CLOSE_RETRY_UNTIL = clock_time(20, 45)
 
 
@@ -152,12 +154,14 @@ class MarketData:
         self.app_key = credential("KIS_APP_KEY")
         self.app_secret = credential("KIS_APP_SECRET")
         self.krx_key = credential("KRX_API_KEY")
+        self.data_go_kr_key = unquote(credential("DATA_GO_KR_API_KEY"))
         if require_krx_key and not self.krx_key:
             raise DataError("KRX_API_KEY 설정 필요")
 
     def _request(self, method, url, *, headers=None, params=None, json=None):
         service = ("KIS token" if url.endswith("/oauth2/tokenP") else
-                   "KIS market" if url.startswith(KIS) else "KRX market")
+                   "KIS market" if url.startswith(KIS) else
+                   "data.go.kr market" if url.startswith("https://apis.data.go.kr") else "KRX market")
         for attempt in range(3):
             try:
                 response = self.session.request(method, url, headers=headers, params=params,
@@ -395,6 +399,68 @@ class MarketData:
         checked = datetime.now(KST).isoformat(timespec="seconds")
         return {code: Quote(daily[code][0], daily[code][1],
                             "KRX " + daily[code][2], "15:30 KST 정규장 종가",
+                            checked, trade_date=day.isoformat(),
+                            volume_reason="과거 일별 거래량은 15:30 누적과 분리 검증 불가") for code in codes}
+
+    def data_go_kr_closes(self, day):
+        if not self.data_go_kr_key:
+            raise DataError("DATA_GO_KR_API_KEY 설정 필요")
+        result = {}
+        seen = 0
+        target_day = day.strftime("%Y%m%d")
+        for page in range(1, 11):
+            payload = self._request("GET", DATA_GO_KR, params={
+                "serviceKey": self.data_go_kr_key,
+                "resultType": "json",
+                "numOfRows": 3000,
+                "pageNo": page,
+                "basDt": target_day,
+            })
+            response = payload.get("response") or {}
+            header = response.get("header") or {}
+            if str(header.get("resultCode", "")) != "00":
+                code = str(header.get("resultCode", "unknown"))
+                raise DataError(f"data.go.kr rejected getStockPriceInfo: {code}")
+            body = response.get("body") or {}
+            total_count = int(body.get("totalCount") or 0)
+            items = body.get("items")
+            if isinstance(items, dict):
+                rows = items.get("item", [])
+                if isinstance(rows, dict):
+                    rows = [rows]
+            elif isinstance(items, list):
+                rows = items
+            else:
+                rows = []
+            for row in rows:
+                seen += 1
+                if row.get("mrktCtg") not in ("KOSPI", "KOSDAQ"):
+                    continue
+                if str(row.get("basDt", "")).replace("-", "") != target_day:
+                    continue
+                code = str(row.get("srtnCd") or "").removeprefix("A")
+                if not (len(code) == 6 and code.isdigit()):
+                    continue
+                result[code] = (
+                    positive_int(row.get("clpr")),
+                    positive_int(row.get("lstgStCnt") or row.get("lstgStcnt")),
+                )
+            if not rows or seen >= total_count:
+                break
+        if not result:
+            raise KRXCloseEmpty("data.go.kr confirmed close dataset empty or not yet published")
+        return result
+
+    def collect_data_go_kr_close(self, codes, day):
+        """Bulk confirmed closes from data.go.kr (published T+1 ~13:00 KST)."""
+        daily = self.data_go_kr_closes(day)
+        missing = [code for code in codes
+                   if code not in daily or not all(daily[code][:2])]
+        if missing:
+            raise DataError(f"data.go.kr close/share data incomplete ({len(missing)}/{len(codes)})")
+        checked = datetime.now(KST).isoformat(timespec="seconds")
+        return {code: Quote(daily[code][0], daily[code][1],
+                            "공공데이터포털 getStockPriceInfo", "15:30 KST 정규장 종가",
                             checked, trade_date=day.isoformat(),
                             volume_reason="과거 일별 거래량은 15:30 누적과 분리 검증 불가") for code in codes}
 

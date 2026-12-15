@@ -108,6 +108,7 @@ def verify_close_quotes(quotes, codes, day):
     for q in quotes.values():
         if (q.trade_date != day.isoformat()
                 or q.source not in ("KRX stk_bydd_trd", "KRX ksq_bydd_trd",
+                                    "공공데이터포털 getStockPriceInfo",
                                     "KIS KRX(J) 15:30 분봉; KIS 상장주식수")
                 or (q.price is not None and q.price <= 0)
                 or (q.shares is not None and q.shares <= 0)
@@ -266,16 +267,21 @@ def main(argv=None):
                         quotes = market.collect_same_day_close(rows, day)
                         log["data_source"] = "KIS KRX(J) exact-date 15:30 minute close"
                 else:
-                    use_kis_historical = (
-                        historical_source == "kis"
-                        or (historical_source == "auto" and not getattr(market, "krx_key", True))
-                    )
-                    if use_kis_historical and hasattr(market, "collect_kis_historical_close"):
+                    if historical_source == "kis" and hasattr(market, "collect_kis_historical_close"):
                         is_open = market.is_open(day)
                         if is_open:
                             quotes = market.collect_kis_historical_close(rows, day)
                             log["data_source"] = "KIS KRX(J) historical exact-date 15:30 minute close"
-                    else:
+                    elif historical_source == "data_go_kr":
+                        try:
+                            quotes = market.collect_data_go_kr_close(rows, day)
+                            is_open = True
+                            log["data_source"] = "data.go.kr confirmed daily close"
+                        except KRXCloseEmpty:
+                            is_open = market.is_open(day)
+                            if is_open:
+                                raise
+                    elif historical_source == "krx":
                         try:
                             quotes = market.collect_verified_close(rows, day)
                             is_open = True
@@ -283,19 +289,36 @@ def main(argv=None):
                         except KRXCloseEmpty:
                             is_open = market.is_open(day)
                             if is_open:
-                                if historical_source == "auto" and hasattr(market, "collect_kis_historical_close"):
-                                    quotes = market.collect_kis_historical_close(rows, day)
-                                    log["data_source"] = "KIS KRX(J) historical exact-date 15:30 minute close (KRX empty fallback)"
-                                else:
-                                    raise
-                        except DataError:
-                            if historical_source == "auto" and hasattr(market, "collect_kis_historical_close"):
-                                is_open = market.is_open(day)
-                                if is_open:
-                                    quotes = market.collect_kis_historical_close(rows, day)
-                                    log["data_source"] = "KIS KRX(J) historical exact-date 15:30 minute close (KRX error fallback)"
-                            else:
                                 raise
+                    else:
+                        quotes = None
+                        is_open = None
+                        last_error = None
+                        if getattr(market, "krx_key", True):
+                            try:
+                                quotes = market.collect_verified_close(rows, day)
+                                is_open = True
+                                log["data_source"] = "KRX market-wide confirmed daily close"
+                            except DataError as exc:
+                                last_error = exc
+                        if quotes is None:
+                            is_open = market.is_open(day)
+                            if is_open:
+                                if getattr(market, "data_go_kr_key", "") and hasattr(market, "collect_data_go_kr_close"):
+                                    try:
+                                        quotes = market.collect_data_go_kr_close(rows, day)
+                                        log["data_source"] = "data.go.kr confirmed daily close (KRX fallback)"
+                                    except DataError as exc:
+                                        last_error = exc
+                                if quotes is None:
+                                    if hasattr(market, "collect_kis_historical_close"):
+                                        quotes = market.collect_kis_historical_close(rows, day)
+                                        suffix = "KRX empty fallback" if isinstance(last_error, KRXCloseEmpty) else "KRX error fallback"
+                                        log["data_source"] = f"KIS KRX(J) historical exact-date 15:30 minute close ({suffix})"
+                                    elif last_error is not None:
+                                        raise last_error
+                                    else:
+                                        raise DataError("historical close source unavailable")
                 if not is_open:
                     if not args.dry_run:
                         ledger = ledger or Ledger()

@@ -116,28 +116,38 @@ def use_site_yoy(key, previous, current):
 
 def historical_source_mode():
     mode = os.getenv("VALUATION_HISTORICAL_SOURCE", "auto").strip().lower() or "auto"
-    if mode not in ("auto", "krx", "kis"):
-        raise ValueError("VALUATION_HISTORICAL_SOURCE must be auto, krx, or kis")
+    if mode not in ("auto", "krx", "data_go_kr", "kis"):
+        raise ValueError("VALUATION_HISTORICAL_SOURCE must be auto, krx, data_go_kr, or kis")
     return mode
 
 
 def prior_close(market, codes, day):
     source_mode = historical_source_mode()
-    use_kis = source_mode == "kis" or (source_mode == "auto" and not getattr(market, "krx_key", True))
     candidate = day - timedelta(days=1)
     for _ in range(10):
         if candidate.weekday() < 5 and market.is_open(candidate):
-            if use_kis and hasattr(market, "collect_kis_historical_close"):
-                quotes = market.collect_kis_historical_close(codes, candidate, include_shares=False)
-                return candidate, quotes
-            try:
-                quotes = market.collect_verified_close(codes, candidate)
-                return candidate, quotes
-            except DataError:
-                if source_mode == "auto" and hasattr(market, "collect_kis_historical_close"):
-                    quotes = market.collect_kis_historical_close(codes, candidate, include_shares=False)
-                    return candidate, quotes
-                raise
+            if source_mode == "data_go_kr":
+                return candidate, market.collect_data_go_kr_close(codes, candidate)
+            if source_mode == "kis" and hasattr(market, "collect_kis_historical_close"):
+                return candidate, market.collect_kis_historical_close(codes, candidate, include_shares=False)
+            last_error = None
+            if source_mode == "krx" or getattr(market, "krx_key", True):
+                try:
+                    return candidate, market.collect_verified_close(codes, candidate)
+                except DataError as exc:
+                    if source_mode == "krx":
+                        raise
+                    last_error = exc
+            if source_mode == "auto" and getattr(market, "data_go_kr_key", "") and hasattr(market, "collect_data_go_kr_close"):
+                try:
+                    return candidate, market.collect_data_go_kr_close(codes, candidate)
+                except DataError as exc:
+                    last_error = exc
+            if source_mode == "auto" and hasattr(market, "collect_kis_historical_close"):
+                return candidate, market.collect_kis_historical_close(codes, candidate, include_shares=False)
+            if last_error is not None:
+                raise last_error
+            raise DataError("previous trading day source unavailable")
         candidate -= timedelta(days=1)
     raise DataError("previous trading day not verified")
 
