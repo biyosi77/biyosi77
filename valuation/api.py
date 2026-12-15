@@ -145,7 +145,7 @@ def reconcile_closing_volume(rows, day, close_price, auction_volume):
 
 
 class MarketData:
-    def __init__(self, session=None, sleep=time.sleep, *, require_krx_key=True):
+    def __init__(self, session=None, sleep=time.sleep, *, require_krx_key=False):
         self.session = session or requests.Session()
         self.sleep = sleep
         self.token = None
@@ -225,6 +225,8 @@ class MarketData:
         raise DataError("KIS session retries exhausted")
 
     def krx(self, endpoint, day):
+        if not self.krx_key:
+            raise DataError("KRX_API_KEY 설정 필요")
         payload = self._request("GET", KRX + "/" + endpoint,
                                 headers={"AUTH_KEY": self.krx_key},
                                 params={"basDd": day.strftime("%Y%m%d")})
@@ -395,6 +397,51 @@ class MarketData:
                             "KRX " + daily[code][2], "15:30 KST 정규장 종가",
                             checked, trade_date=day.isoformat(),
                             volume_reason="과거 일별 거래량은 15:30 누적과 분리 검증 불가") for code in codes}
+
+    def collect_kis_historical_close(self, codes, day, *, include_shares=True):
+        """Collect exact 15:30 KRX(J) minute closes for a past trade date via KIS."""
+        ordered = list(codes)
+        if not ordered:
+            raise DataError("empty stock universe")
+        source_label = "KIS KRX(J) 15:30 분봉; KIS 상장주식수"
+        quotes = {}
+        for index, code in enumerate(ordered):
+            if index:
+                self.sleep(0.2)
+            checked = datetime.now(KST).isoformat(timespec="seconds")
+            try:
+                bar = self.minute(code, day, "153000")
+                if bar is None or bar[0] != "153000":
+                    reason = (f"15:30 KRX 정규장 분봉 미확인 (마지막 {bar[0][:2]}:{bar[0][2:4]})"
+                              if bar else "15:30 KRX 정규장 분봉 미확인")
+                    quotes[code] = Quote(
+                        None, None, source_label, "", checked, reason, day.isoformat(),
+                        volume_reason="과거 일별 거래량은 15:30 누적과 분리 검증 불가",
+                    )
+                    continue
+                shares = self.current_shares(code) if include_shares else None
+                reason = "" if (not include_shares or shares is not None) else "상장주식 수 미확인"
+                if not include_shares:
+                    reason = "전일 종가 전용 (상장주식 수 생략)"
+                quotes[code] = Quote(
+                    bar[1], shares, source_label, "15:30 KST 정규장 종가", checked,
+                    reason, day.isoformat(),
+                    volume_reason="과거 일별 거래량은 15:30 누적과 분리 검증 불가",
+                )
+            except DataError as exc:
+                if any(term in str(exc) for term in ("rate limited", "EGW00201", "HTTP 401", "HTTP 403", "token")):
+                    raise
+                quotes[code] = Quote(
+                    None, None, source_label, "", checked, "KIS 과거 종가/주식 수 조회 실패",
+                    day.isoformat(), volume_reason="과거 일별 거래량은 15:30 누적과 분리 검증 불가",
+                )
+        if include_shares:
+            ok = any(q.price is not None and q.shares is not None for q in quotes.values())
+        else:
+            ok = any(q.price is not None for q in quotes.values())
+        if not ok:
+            raise DataError("KIS historical KRX close collection failed for all stocks")
+        return quotes
 
     def collect(self, codes, day, slot):
         if slot not in ("1130", "1500"):

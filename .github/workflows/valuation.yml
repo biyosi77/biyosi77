@@ -58,6 +58,7 @@ jobs:
       RESEND: ${{ github.event_name == 'schedule' && 'false' || inputs.resend }}
       OUTPUT_DIR: valuation-output
       VALUATION_CONSENSUS_TREND_CODES: all
+      VALUATION_HISTORICAL_SOURCE: ${{ vars.VALUATION_HISTORICAL_SOURCE || 'auto' }}
       KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
       KIS_APP_SECRET: ${{ secrets.KIS_APP_SECRET }}
       KRX_API_KEY: ${{ secrets.KRX_API_KEY }}

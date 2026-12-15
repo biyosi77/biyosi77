@@ -1,6 +1,7 @@
 """Refresh the approved 2026–28 grouped layout from verified market and annual sources."""
 from copy import copy
 from math import isclose
+import os
 from datetime import timedelta
 from pathlib import Path
 
@@ -113,12 +114,30 @@ def use_site_yoy(key, previous, current):
             and current.get("op_yoy" if key == "op" else "net_total_yoy") is not None)
 
 
+def historical_source_mode():
+    mode = os.getenv("VALUATION_HISTORICAL_SOURCE", "auto").strip().lower() or "auto"
+    if mode not in ("auto", "krx", "kis"):
+        raise ValueError("VALUATION_HISTORICAL_SOURCE must be auto, krx, or kis")
+    return mode
+
+
 def prior_close(market, codes, day):
+    source_mode = historical_source_mode()
+    use_kis = source_mode == "kis" or (source_mode == "auto" and not getattr(market, "krx_key", True))
     candidate = day - timedelta(days=1)
     for _ in range(10):
         if candidate.weekday() < 5 and market.is_open(candidate):
-            quotes = market.collect_verified_close(codes, candidate)
-            return candidate, quotes
+            if use_kis and hasattr(market, "collect_kis_historical_close"):
+                quotes = market.collect_kis_historical_close(codes, candidate, include_shares=False)
+                return candidate, quotes
+            try:
+                quotes = market.collect_verified_close(codes, candidate)
+                return candidate, quotes
+            except DataError:
+                if source_mode == "auto" and hasattr(market, "collect_kis_historical_close"):
+                    quotes = market.collect_kis_historical_close(codes, candidate, include_shares=False)
+                    return candidate, quotes
+                raise
         candidate -= timedelta(days=1)
     raise DataError("previous trading day not verified")
 

@@ -801,3 +801,149 @@ def test_same_day_run_parallelizes_market_and_consensus_and_cancels_on_market_er
     log2 = json.loads((out_dir2 / "run.json").read_text(encoding="utf-8"))
     assert log2["status"] == "failed"
     assert log2["failure_stage"] == "market_data"
+
+
+def test_kis_historical_close_uses_exact_1530_bar_and_optional_shares():
+    from valuation.run import verify_close_quotes
+
+    day = date(2026, 12, 14)
+    client = MarketData.__new__(MarketData)
+    sleeps = []
+    share_calls = []
+    client.sleep = sleeps.append
+
+    def fake_minute(code, d, cutoff="113000"):
+        assert d == day and cutoff == "153000"
+        return ("153000", 225000) if code == "005930" else ("152900", 10000)
+
+    def fake_shares(code):
+        share_calls.append(code)
+        return 5846278608
+
+    client.minute = fake_minute
+    client.current_shares = fake_shares
+    quotes = client.collect_kis_historical_close(["005930", "172670"], day, include_shares=True)
+    verify_close_quotes(quotes, ["005930", "172670"], day)
+    assert quotes["005930"].price == 225000 and quotes["005930"].shares == 5846278608
+    assert quotes["172670"].price is None and "15:30" in quotes["172670"].reason
+    assert share_calls == ["005930"]
+    assert sleeps == [0.2]
+
+    # include_shares=False skips current_shares calls
+    client.current_shares = lambda _: pytest.fail("should not query shares when include_shares=False")
+    no_shares = client.collect_kis_historical_close(["005930"], day, include_shares=False)
+    assert no_shares["005930"].price == 225000 and no_shares["005930"].shares is None
+
+    # All stocks missing raises DataError
+    client.minute = lambda *args, **kwargs: None
+    with pytest.raises(DataError, match="failed for all stocks"):
+        client.collect_kis_historical_close(["005930"], day, include_shares=True)
+
+
+def test_historical_source_auto_falls_back_to_kis_and_kis_mode_skips_krx(monkeypatch, tmp_path):
+    from datetime import timedelta
+    import valuation.run as run
+    from valuation.expanded import prior_close
+
+    # 1) prior_close fallback in auto mode and direct KIS in kis mode
+    class PriorMarket:
+        krx_key = "krx-key"
+        def __init__(self):
+            self.krx_calls = 0
+            self.kis_calls = []
+
+        def is_open(self, day):
+            return day.weekday() < 5
+
+        def collect_verified_close(self, codes, day):
+            self.krx_calls += 1
+            raise DataError("KRX market request failed (ReadTimeout)")
+
+        def collect_kis_historical_close(self, codes, day, *, include_shares=True):
+            self.kis_calls.append((day, include_shares))
+            return {
+                code: Quote(
+                    10000, None if not include_shares else 1_000_000,
+                    "KIS KRX(J) 15:30 분봉; KIS 상장주식수", "15:30 KST 정규장 종가",
+                    "2026-12-15T12:00:00+09:00", "" if include_shares else "생략", day.isoformat(),
+                )
+                for code in codes
+            }
+
+    monkeypatch.setenv("VALUATION_HISTORICAL_SOURCE", "auto")
+    pm = PriorMarket()
+    pday, pquotes = prior_close(pm, ["005930"], date(2026, 12, 15))
+    assert pday == date(2026, 12, 14) and pquotes["005930"].price == 10000
+    assert pm.krx_calls == 1 and pm.kis_calls == [(date(2026, 12, 14), False)]
+
+    monkeypatch.setenv("VALUATION_HISTORICAL_SOURCE", "kis")
+    pm2 = PriorMarket()
+    pday2, _ = prior_close(pm2, ["005930"], date(2026, 12, 15))
+    assert pday2 == date(2026, 12, 14)
+    assert pm2.krx_calls == 0 and pm2.kis_calls == [(date(2026, 12, 14), False)]
+
+    # 2) run.main() historical run in kis mode and auto fallback mode
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 15, 12, 0, 0, tzinfo=tz)
+
+    class HistoricalMarket:
+        krx_key = "krx-key"
+
+        def is_open(self, day):
+            return day.weekday() < 5
+
+        def collect_verified_close(self, codes, day):
+            raise DataError("KRX market request failed (ReadTimeout)")
+
+        def collect_kis_historical_close(self, codes, day, *, include_shares=True):
+            return {
+                code: Quote(
+                    10000 + i, 1_000_000 if include_shares else None,
+                    "KIS KRX(J) 15:30 분봉; KIS 상장주식수", "15:30 KST 정규장 종가",
+                    "2026-12-15T12:00:00+09:00", "" if include_shares else "생략", day.isoformat(),
+                    volume_reason="과거 일별 거래량은 15:30 누적과 분리 검증 불가",
+                )
+                for i, code in enumerate(codes)
+            }
+
+    def fake_consensus(rows, day):
+        return {
+            code: {
+                "years": {
+                    y: {
+                        "basis": "연결", "month": "12",
+                        "period": f"{y}.12({'A' if y == 2025 else 'E'})",
+                        "net": 100.0, "op": 200.0, "net_total_yoy": 0.1, "op_yoy": 0.1, "roe": 0.1,
+                    }
+                    for y in range(2025, 2029)
+                },
+                "source": "FnGuide", "checked": "2026-12-15T12:00:01+09:00", "reason": "",
+            }
+            for code in rows
+        }
+
+    monkeypatch.setattr(run, "datetime", FrozenDateTime)
+    monkeypatch.setattr(run, "MarketData", HistoricalMarket)
+    monkeypatch.setattr(run, "fetch_consensus", fake_consensus)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+    monkeypatch.setenv("TRADE_DATE", "2026-12-14")
+    monkeypatch.setenv("DISPATCH_SOURCE", "manual")
+    monkeypatch.setenv("SLOT", "close")
+    monkeypatch.setenv("DRY_RUN", "true")
+    monkeypatch.delenv("VALUATION_CONSENSUS_TREND_CODES", raising=False)
+
+    out_kis = tmp_path / "kis_mode"
+    monkeypatch.setenv("VALUATION_HISTORICAL_SOURCE", "kis")
+    assert run.main(["--output-dir", str(out_kis)]) == 0
+    log_kis = json.loads((out_kis / "run.json").read_text(encoding="utf-8"))
+    assert log_kis["status"] == "validated"
+    assert log_kis["data_source"] == "KIS KRX(J) historical exact-date 15:30 minute close"
+
+    out_auto = tmp_path / "auto_fallback"
+    monkeypatch.setenv("VALUATION_HISTORICAL_SOURCE", "auto")
+    assert run.main(["--output-dir", str(out_auto)]) == 0
+    log_auto = json.loads((out_auto / "run.json").read_text(encoding="utf-8"))
+    assert log_auto["status"] == "validated"
+    assert log_auto["data_source"] == "KIS KRX(J) historical exact-date 15:30 minute close (KRX error fallback)"

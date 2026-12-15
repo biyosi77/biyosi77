@@ -16,7 +16,7 @@ from openpyxl import load_workbook
 from .api import DataError, KRXCloseEmpty, KST, MarketData, Quote
 from .delivery import DeliveryError, DuplicateDelivery, Ledger, Telegram
 from .workbook import MAIN, RAW, build, records
-from .expanded import build_expanded, prior_close
+from .expanded import build_expanded, historical_source_mode, prior_close
 from .consensus import fetch_consensus
 from .consensus_trend import period_parameter, selected_codes
 
@@ -254,6 +254,7 @@ def main(argv=None):
                 quotes = fixture_quotes(template, rows)
             else:
                 market = MarketData()
+                historical_source = historical_source_mode()
                 if day == now.date():
                     is_open = market.is_open(day)
                     if is_open:
@@ -265,14 +266,36 @@ def main(argv=None):
                         quotes = market.collect_same_day_close(rows, day)
                         log["data_source"] = "KIS KRX(J) exact-date 15:30 minute close"
                 else:
-                    try:
-                        quotes = market.collect_verified_close(rows, day)
-                        is_open = True
-                        log["data_source"] = "KRX market-wide confirmed daily close"
-                    except KRXCloseEmpty:
+                    use_kis_historical = (
+                        historical_source == "kis"
+                        or (historical_source == "auto" and not getattr(market, "krx_key", True))
+                    )
+                    if use_kis_historical and hasattr(market, "collect_kis_historical_close"):
                         is_open = market.is_open(day)
                         if is_open:
-                            raise
+                            quotes = market.collect_kis_historical_close(rows, day)
+                            log["data_source"] = "KIS KRX(J) historical exact-date 15:30 minute close"
+                    else:
+                        try:
+                            quotes = market.collect_verified_close(rows, day)
+                            is_open = True
+                            log["data_source"] = "KRX market-wide confirmed daily close"
+                        except KRXCloseEmpty:
+                            is_open = market.is_open(day)
+                            if is_open:
+                                if historical_source == "auto" and hasattr(market, "collect_kis_historical_close"):
+                                    quotes = market.collect_kis_historical_close(rows, day)
+                                    log["data_source"] = "KIS KRX(J) historical exact-date 15:30 minute close (KRX empty fallback)"
+                                else:
+                                    raise
+                        except DataError:
+                            if historical_source == "auto" and hasattr(market, "collect_kis_historical_close"):
+                                is_open = market.is_open(day)
+                                if is_open:
+                                    quotes = market.collect_kis_historical_close(rows, day)
+                                    log["data_source"] = "KIS KRX(J) historical exact-date 15:30 minute close (KRX error fallback)"
+                            else:
+                                raise
                 if not is_open:
                     if not args.dry_run:
                         ledger = ledger or Ledger()
