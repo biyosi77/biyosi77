@@ -50,6 +50,9 @@ class Forecast:
     net_yoy: float | None = None
     operating_yoy: float | None = None
     fiscal_period: str = ""
+    adr_per_share: bool = False
+    eps_previous: float | None = None
+    revenue_previous: float | None = None
 
 
 @dataclass
@@ -67,6 +70,14 @@ class ReportData:
     forecasts: dict[int, Forecast] = field(default_factory=dict)
     price_source: str = ""
     cap_source: str = ""
+    book_source: str = ""
+    trailing_eps: float | None = None
+    ev_ebitda: float | None = None
+    opm: float | None = None
+    roe: float | None = None
+    target_price: float | None = None
+    analyst_count: int | None = None
+    metrics_source: str = ""
 
 
 def number(value):

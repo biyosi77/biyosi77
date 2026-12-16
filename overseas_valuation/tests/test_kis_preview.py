@@ -25,7 +25,10 @@ class KisPreviewTests(unittest.TestCase):
     def test_scope_filters_before_creating_market_requests(self):
         full = select_stocks(self.stocks, "us_japan")
         self.assertEqual({stock.nation for stock in full}, {"USA", "JPN"})
-        self.assertEqual(len(full), sum(stock.nation in {"USA", "JPN"} for stock in self.stocks))
+        symbols = {stock.symbol for stock in full}
+        self.assertEqual(len(full), 304)
+        self.assertNotIn("BRKRP", symbols)
+        self.assertTrue({"ANT", "CBRS", "SPCX"}.issubset(symbols))
         self.assertEqual({stock.symbol for stock in select_stocks(full, "sample")}, SAMPLE)
         with self.assertRaises(DataError):
             select_stocks(self.stocks, "off")
@@ -101,10 +104,10 @@ class KisPreviewTests(unittest.TestCase):
             try:
                 self.assertEqual(book[MAIN]["H9"].value, 100)
                 self.assertEqual(book[MAIN]["I9"].value, "미확인")
-                self.assertEqual(book[MAIN]["L9"].value, "미확인")
+                self.assertEqual(book[MAIN]["O9"].value, "미확인")
                 self.assertIn("KIS", book[PRICES]["O7"].value)
                 self.assertEqual(book[PRICES]["P7"].value, "미확인")
-                self.assertEqual(book[PRICES]["T7"].value, 20)
-                self.assertEqual(book[PRICES]["U7"].value, 25)
+                self.assertEqual(book[PRICES]["V7"].value, 20)
+                self.assertEqual(book[PRICES]["W7"].value, 25)
             finally:
                 book.close()

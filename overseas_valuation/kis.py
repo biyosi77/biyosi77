@@ -19,6 +19,7 @@ KIS_DOCS = "https://github.com/koreainvestment/open-trading-api/tree/main/exampl
 KIS_DETAIL_DOCS = "https://github.com/koreainvestment/open-trading-api/tree/main/examples_llm/overseas_stock/price_detail"
 VENUES = {("USA", "NASDAQ"): "NAS", ("USA", "NYSE"): "NYS", ("JPN", "TOKYO"): "TSE"}
 SAMPLE = {"AAPL", "NVDA", "IBM", "6857.T", "6501.T", "8035.T"}
+EXCLUDED_SYMBOLS = frozenset({"BRKRP"})
 
 
 class KisPreviewSession(requests.Session):
@@ -43,6 +44,7 @@ def select_stocks(stocks, scope):
     if scope not in {"sample", "us_japan"}:
         raise DataError("지원하지 않는 미국·일본 테스트 범위입니다")
     selected = [stock for stock in stocks if (stock.nation, stock.exchange) in VENUES
+                and stock.symbol not in EXCLUDED_SYMBOLS
                 and (scope == "us_japan" or stock.symbol in SAMPLE)]
     if scope == "sample" and {stock.symbol for stock in selected} != SAMPLE:
         raise DataError("미국·일본 테스트 종목과 승인 목록이 일치하지 않습니다")
