@@ -39,6 +39,18 @@ def report_cutoff(day):
     return datetime.combine(day, time(7, 30) if day.weekday() == 5 else time(16, 25), KST)
 
 
+def scheduled_report_day(now, schedule_cron=""):
+    day = now.date()
+    cron = (schedule_cron or "").strip()
+    if cron == "30 11 * * 1-5":
+        return day - timedelta(days=1) if now.time() < time(16, 25) else day
+    if cron == "30 23 * * 5":
+        return day - timedelta(days=1) if day.weekday() == 6 else day
+    if report_cutoff(day) > now:
+        return day - timedelta(days=1)
+    return day
+
+
 def log(path, state):
     path.write_text(json.dumps(state,ensure_ascii=False,indent=2),encoding="utf-8")
 
@@ -116,8 +128,11 @@ def run():
     output.mkdir(parents=True,exist_ok=True)
     status = output/"run.json"
     now = datetime.now(KST)
-    raw_day = os.getenv("REPORT_DATE") or now.date().isoformat()
     scheduled = os.getenv("GITHUB_EVENT_NAME") == "schedule"
+    schedule_cron = os.getenv("SCHEDULE_CRON", "")
+    raw_day = os.getenv("REPORT_DATE") or (
+        scheduled_report_day(now, schedule_cron).isoformat() if scheduled else now.date().isoformat()
+    )
     dry_run = not scheduled and os.getenv("DRY_RUN","true") != "false"
     test_send = not scheduled and os.getenv("TEST_SEND","true") != "false"
     resend = not scheduled and os.getenv("RESEND","false") == "true"

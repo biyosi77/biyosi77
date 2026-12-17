@@ -121,6 +121,7 @@ jobs:
     env:
       TZ: Asia/Seoul
       OUTPUT_DIR: overseas-output
+      SCHEDULE_CRON: ${{ github.event.schedule }}
       REPORT_DATE: ${{ inputs.report_date }}
       DRY_RUN: ${{ inputs.dry_run }}
       TEST_SEND: ${{ inputs.test_send }}

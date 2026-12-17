@@ -10,7 +10,7 @@ from openpyxl import load_workbook
 from overseas_valuation.data import KST, Forecast, ReportData, sessions
 from overseas_valuation.kis import daily_report_data
 from overseas_valuation.report import MAIN, PRICES, UNAVAILABLE, build
-from overseas_valuation.run import manifest, prior_workday, report_cutoff, run
+from overseas_valuation.run import manifest, prior_workday, report_cutoff, run, scheduled_report_day
 
 DAY = date(2026,12,2)
 DAY_BEFORE = date(2026,12,1)
@@ -273,6 +273,50 @@ class OverseasReportTest(unittest.TestCase):
             self.assertIn("2026-12-19T07:30:00+09:00", run_json)
             prices.assert_not_called()
             telegram.assert_not_called()
+
+    def test_delayed_schedule_past_midnight_resolves_previous_day(self):
+        self.assertEqual(
+            scheduled_report_day(datetime(2026, 12, 18, 2, 16, tzinfo=KST), "30 11 * * 1-5"),
+            date(2026, 12, 17),
+        )
+        self.assertEqual(
+            scheduled_report_day(datetime(2026, 12, 19, 2, 16, tzinfo=KST), "30 11 * * 1-5"),
+            date(2026, 12, 18),
+        )
+        self.assertEqual(
+            scheduled_report_day(datetime(2026, 12, 19, 8, 35, tzinfo=KST), "30 23 * * 5"),
+            date(2026, 12, 19),
+        )
+        self.assertEqual(
+            scheduled_report_day(datetime(2026, 12, 20, 1, 10, tzinfo=KST), "30 23 * * 5"),
+            date(2026, 12, 19),
+        )
+
+        with tempfile.TemporaryDirectory() as work, patch.dict(os.environ, {
+            "OUTPUT_DIR": work,
+            "GITHUB_EVENT_NAME": "schedule",
+            "SCHEDULE_CRON": "30 11 * * 1-5",
+            "TELEGRAM_OVERSEAS_CHAT_ID": "12345",
+        }, clear=True), patch("overseas_valuation.run.datetime") as clock, patch(
+            "overseas_valuation.run.sessions",
+            side_effect=[
+                (date(2026, 12, 17), date(2026, 12, 16)),
+                (date(2026, 12, 16), date(2026, 12, 15)),
+                (date(2026, 12, 16), date(2026, 12, 15)),
+                (date(2026, 12, 15), date(2026, 12, 14)),
+            ],
+        ), patch("overseas_valuation.run.Telegram"), patch(
+            "overseas_valuation.run.Ledger"
+        ) as ledger, patch("overseas_valuation.run.collect_prices") as prices:
+            clock.now.return_value = datetime(2026, 12, 18, 2, 16, tzinfo=KST)
+            clock.combine.side_effect = datetime.combine
+            ledger.return_value.read.return_value = ({"status": "sent"}, None)
+            run()
+            run_json = (Path(work) / "run.json").read_text(encoding="utf-8")
+            self.assertIn('"report_date": "2026-12-17"', run_json)
+            self.assertIn('"status": "already_sent"', run_json)
+            ledger.return_value.read.assert_called_once_with("overseas_20261217")
+            prices.assert_not_called()
 
 
 if __name__ == "__main__":
