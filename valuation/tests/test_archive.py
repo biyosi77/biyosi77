@@ -203,3 +203,38 @@ def test_drive_folder_lookup_allows_moving_folder_out_of_root():
     assert "mimeType = 'application/vnd.google-apps.folder'" in folder_q
     assert "valuationArchiveKey" in folder_q
     assert "'folder' in parents" in file_q
+
+
+def test_notion_resolves_page_with_inline_child_database():
+    page_hex = "11111111111111111111111111111111"
+    page_uuid = str(UUID(page_hex))
+    db_uuid = str(UUID("22222222222222222222222222222222"))
+    page_url = f"https://www.notion.so/myworkspace/해외-{page_hex}"
+    drive_url = "https://drive.google.com/file/d/verified/view"
+    session = Mock()
+    session.request.side_effect = [
+        reply(404),
+        reply(400),
+        reply(200, {"results": [{"type": "child_database", "id": db_uuid}]}),
+        reply(200, {"data_sources": [{"id": DATA_SOURCE_ID}]}),
+        reply(200, {"results": []}),
+        reply(200, {"id": "upload"}),
+        reply(200, {"status": "uploaded"}),
+        reply(200, {"id": "page"}),
+    ]
+    archive_notion(session, REPORT, DATA, "2026-12-08", "token", page_url, drive_url)
+    assert session.request.call_args_list[0].args == ("POST", f"https://api.notion.com/v1/data_sources/{page_uuid}/query")
+    assert session.request.call_args_list[1].args == ("GET", f"https://api.notion.com/v1/databases/{page_uuid}")
+    assert session.request.call_args_list[2].args == ("GET", f"https://api.notion.com/v1/blocks/{page_uuid}/children")
+    assert session.request.call_args_list[3].args == ("GET", f"https://api.notion.com/v1/databases/{db_uuid}")
+    assert session.request.call_args_list[4].args == ("POST", f"https://api.notion.com/v1/data_sources/{DATA_SOURCE_ID}/query")
+    assert session.request.call_args_list[7].kwargs["json"]["parent"]["data_source_id"] == DATA_SOURCE_ID
+
+    session.request.reset_mock()
+    session.request.side_effect = [
+        reply(404),
+        reply(400),
+        reply(200, {"results": [{"type": "table", "id": "33333333-3333-3333-3333-333333333333"}]}),
+    ]
+    with pytest.raises(ArchiveError, match="no inline database"):
+        archive_notion(session, REPORT, DATA, "2026-12-08", "token", page_url, drive_url)

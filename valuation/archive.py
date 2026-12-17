@@ -152,19 +152,54 @@ def find_notion_page(session, headers, source, name):
     return _extract_single_page(_query_notion_pages(session, headers, source, name))
 
 
-def resolve_notion_source_and_page(session, headers, raw_source, name):
-    source = parse_notion_id(raw_source)
-    found = _query_notion_pages(session, headers, source, name, accepted=(404,))
-    if found is not None:
-        return source, _extract_single_page(found)
-    database = request(session, "GET", f"{NOTION}/databases/{source}", "Notion database lookup", attempts=3, headers=headers)
+def _resolve_database_data_source(session, headers, database_id):
+    database = request(
+        session,
+        "GET",
+        f"{NOTION}/databases/{database_id}",
+        "Notion database lookup",
+        attempts=3,
+        accepted=(400,),
+        headers=headers,
+    )
+    if database is None:
+        return None
     sources = database.get("data_sources") or []
     if len(sources) == 1 and sources[0].get("id"):
-        resolved = UUID(sources[0]["id"])
-        return resolved, find_notion_page(session, headers, resolved, name)
+        return UUID(sources[0]["id"])
     if len(sources) > 1:
         raise ArchiveError("Notion database has multiple data sources; set data_source_id directly")
     raise ArchiveError("Notion database has no accessible data source")
+
+
+def resolve_notion_source_and_page(session, headers, raw_source, name):
+    source = parse_notion_id(raw_source)
+    found = _query_notion_pages(session, headers, source, name, accepted=(400, 404))
+    if found is not None:
+        return source, _extract_single_page(found)
+    resolved = _resolve_database_data_source(session, headers, source)
+    if resolved is None:
+        children = request(
+            session,
+            "GET",
+            f"{NOTION}/blocks/{source}/children",
+            "Notion page lookup",
+            attempts=3,
+            headers=headers,
+            params={"page_size": 100},
+        )
+        child_dbs = [
+            b["id"] for b in (children.get("results") or []) if b.get("type") == "child_database" and b.get("id")
+        ]
+        if len(child_dbs) == 1:
+            resolved = _resolve_database_data_source(session, headers, UUID(child_dbs[0]))
+            if resolved is None:
+                raise ArchiveError("Notion inline database lookup failed")
+        elif len(child_dbs) > 1:
+            raise ArchiveError("Notion page has multiple inline databases; link the database directly")
+        else:
+            raise ArchiveError("Notion page has no inline database; create a Notion Database (not a plain table)")
+    return resolved, find_notion_page(session, headers, resolved, name)
 
 
 def archive_notion(session, report, data, day, token, source, drive_url):
