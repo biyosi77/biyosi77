@@ -224,8 +224,10 @@ class OverseasReportTest(unittest.TestCase):
             self.assertEqual(sheet["C9"].font.sz, 9)
             self.assertTrue(sheet["C9"].alignment.wrap_text)
             self.assertGreater(sheet.column_dimensions["C"].width, sheet.column_dimensions["D"].width)
-            self.assertEqual(sheet["R9"].fill.fgColor.rgb[-6:], "FFF2CC")
-            self.assertEqual(sheet["S9"].fill.fgColor.rgb[-6:], "FFF2CC")
+            for col_letter in ("Q", "R", "S"):
+                self.assertEqual(sheet[f"{col_letter}9"].fill.fgColor.rgb[-6:], "FFF2CC")
+            for col_letter in ("T", "U", "V"):
+                self.assertEqual(sheet[f"{col_letter}9"].fill.fgColor.rgb[-6:], "FCE4E4")
             ranked = [r for r in sheet.iter_rows(min_row=9, values_only=True) if isinstance(r[0], int)]
             self.assertEqual([r[0] for r in ranked], list(range(1, len(ranked) + 1)))
             self.assertEqual([r[17] for r in ranked], sorted(r[17] for r in ranked))

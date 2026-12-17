@@ -17,6 +17,7 @@ MISSING, UNAVAILABLE = "미확인", "미산출"
 MAIN, EARNINGS, PRICES, UNIVERSE = "해외 밸류에이션", "연간 실적·전망", "시세 원자료", "종목 분류"
 AUDIT = "대체출처 대사"
 NAVY, YELLOW, HEADER_YELLOW = "1E344A", "FFF2CC", "F8DD72"
+RED, HEADER_RED = "FCE4E4", "F5B7B1"
 NUMBER, INT, PCT, MULTIPLE = "#,##0.00", "#,##0", "0.00%;[Red]-0.00%;0.00%", '0.0"x"'
 RATIO_2 = '0.00"x"'
 
@@ -488,9 +489,14 @@ def build(path, stocks, mapping, data, cutoff, *, kis_multiples=None, preview=Fa
         autosize(sheet, top, cache if sheet is main else None)
     main.freeze_panes = "D9"
     for row in range(8, main.max_row + 1):
-        for col in (18, 19):
+        for col in (17, 18, 19):
             cell = main.cell(row, col)
             cell.fill = PatternFill("solid", fgColor=HEADER_YELLOW if row == 8 else YELLOW)
+            if row == 8:
+                cell.font = Font(name="맑은 고딕", size=9, bold=True, color=NAVY)
+        for col in (20, 21, 22):
+            cell = main.cell(row, col)
+            cell.fill = PatternFill("solid", fgColor=HEADER_RED if row == 8 else RED)
             if row == 8:
                 cell.font = Font(name="맑은 고딕", size=9, bold=True, color=NAVY)
         if row > 8:
