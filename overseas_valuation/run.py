@@ -171,6 +171,10 @@ def run():
             data, multiples = collect_prices(stocks, dates, cutoff.date() == now.date(), state)
         else:
             raise DataError("지원하지 않는 해외 시세 출처입니다")
+        print(
+            f"[overseas] prices collected: {state.get('confirmed_closes', 0)}/{len(stocks)} (source={price_source})",
+            flush=True,
+        )
 
         forecasts = load_forecasts(day, {stock.symbol for stock in universe}, now, state, stocks=stocks, data=data)
         state["confirmed_market_caps"] = sum(item.cap is not None for item in data.values())
@@ -182,6 +186,13 @@ def run():
         op_count = sum(estimate.ebit is not None and estimate.operating_metric == "operating_income"
                        for estimate in fy27)
         adequacy = evaluate_adequacy(stocks, data)
+        opened = state.get("consensus_circuit_opened") or []
+        circuit_note = f" circuit_opened={opened}" if opened else ""
+        print(
+            f"[overseas] consensus collected: fy27_eps={adequacy['fy27_eps']}/{len(stocks)} "
+            f"fy28_eps={adequacy['fy28_eps']}/{len(stocks)} sources={state.get('consensus_sources', {})}{circuit_note}",
+            flush=True,
+        )
         report_dir = Path(os.getenv("REPORT_OUTPUT_DIR") or output)
         report_dir.mkdir(parents=True, exist_ok=True)
         file = report_dir/f"overseas_valuation_{day:%Y%m%d}.xlsx"
@@ -192,6 +203,10 @@ def run():
                      fy27_forecasts=len(fy27), fy27_net_income=net_count, fy27_operating_income=op_count,
                      archive_ready=bool(not dry_run and not test_send and adequacy["adequacy_passed"]),
                      **adequacy)
+        print(
+            f"[overseas] workbook verified: {file.name} (archive_ready={state['archive_ready']})",
+            flush=True,
+        )
         if dry_run:
             return
         if not adequacy["adequacy_passed"]:

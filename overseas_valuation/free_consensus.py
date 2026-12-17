@@ -18,6 +18,9 @@ ALLOWED_YEARS = (2026, 2027, 2028)
 US_ADR_SYMBOLS = frozenset({"TSM", "ASML", "ARM", "ASX", "STM", "SIMO", "NOK", "ERIC", "BHP", "BIDU"})
 BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 REQUEST_TIMEOUT = (5, 15)
+NASDAQ_ADR_TIMEOUT = (5, 12)
+NASDAQ_FALLBACK_TIMEOUT = (5, 10)
+CIRCUIT_FAILURE_THRESHOLD = 8
 RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
 HOST_MIN_INTERVAL = {
     "stockanalysis.com": 0.22,
@@ -49,6 +52,41 @@ class HostRateLimiter:
             if gap > 0:
                 time.sleep(gap)
             self._last[host] = time.monotonic()
+
+
+class HostCircuitBreaker:
+    """Short-circuit a failing host after consecutive unreachable/timeout errors."""
+
+    def __init__(self, failure_threshold=CIRCUIT_FAILURE_THRESHOLD):
+        self.failure_threshold = failure_threshold
+        self._lock = threading.Lock()
+        self._consecutive = Counter()
+        self._opened = set()
+
+    @staticmethod
+    def _host(url):
+        return urlsplit(url).hostname or ""
+
+    def is_open(self, url):
+        host = self._host(url)
+        with self._lock:
+            return host in self._opened
+
+    def record_success(self, url):
+        host = self._host(url)
+        with self._lock:
+            self._consecutive[host] = 0
+
+    def record_failure(self, url):
+        host = self._host(url)
+        with self._lock:
+            self._consecutive[host] += 1
+            if self._consecutive[host] >= self.failure_threshold:
+                self._opened.add(host)
+
+    def opened_hosts(self):
+        with self._lock:
+            return sorted(self._opened)
 
 
 def parse_scaled(text):
@@ -419,29 +457,62 @@ def _yahoo_session(limiter, http_factory=requests.Session):
     return None, None
 
 
-def _request_with_retry(session, limiter, url, *, headers=None):
+def _request_with_retry(
+    session,
+    limiter,
+    url,
+    *,
+    headers=None,
+    breaker=None,
+    attempts=3,
+    timeout=REQUEST_TIMEOUT,
+):
+    if breaker is not None and breaker.is_open(url):
+        return None
     merged_headers = {"User-Agent": BROWSER_UA}
     if headers:
         merged_headers.update(headers)
-    for attempt in range(3):
+    for attempt in range(attempts):
+        if breaker is not None and breaker.is_open(url):
+            return None
         limiter.wait(url)
         try:
-            resp = session.get(url, headers=merged_headers, timeout=REQUEST_TIMEOUT)
+            resp = session.get(url, headers=merged_headers, timeout=timeout)
         except requests.RequestException:
-            if attempt == 2:
+            if attempt + 1 == attempts:
+                if breaker is not None:
+                    breaker.record_failure(url)
                 return None
             time.sleep(0.5 * (2**attempt))
             continue
         if resp.status_code == 200:
+            if breaker is not None:
+                breaker.record_success(url)
             return resp
-        if resp.status_code in RETRYABLE_STATUS and attempt < 2:
+        if resp.status_code in RETRYABLE_STATUS and attempt + 1 < attempts:
             time.sleep(0.7 * (2**attempt))
             continue
+        if breaker is not None:
+            if resp.status_code in RETRYABLE_STATUS:
+                breaker.record_failure(url)
+            else:
+                breaker.record_success(url)
         return None
     return None
 
 
-def _process_stock(stock, item, *, now, limiter, yahoo_cookies, yahoo_crumb, thread_local, http_factory):
+def _process_stock(
+    stock,
+    item,
+    *,
+    now,
+    limiter,
+    yahoo_cookies,
+    yahoo_crumb,
+    thread_local,
+    http_factory,
+    breaker=None,
+):
     sess = getattr(thread_local, "session", None)
     if sess is None:
         sess = http_factory()
@@ -463,7 +534,15 @@ def _process_stock(stock, item, *, now, limiter, yahoo_cookies, yahoo_crumb, thr
     # 1. US ADRs (Option B): Nasdaq USD EPS only; keep BPS and company-wide metrics gated.
     if stock.nation == "USA" and (not stock.comparable_share or stock.symbol in US_ADR_SYMBOLS):
         n_url = f"https://api.nasdaq.com/api/analyst/{stock.symbol}/earnings-forecast"
-        resp = _request_with_retry(sess, limiter, n_url, headers=nasdaq_headers)
+        resp = _request_with_retry(
+            sess,
+            limiter,
+            n_url,
+            headers=nasdaq_headers,
+            breaker=breaker,
+            attempts=3,
+            timeout=NASDAQ_ADR_TIMEOUT,
+        )
         if resp is not None:
             try:
                 forecasts = parse_nasdaq_yearly(resp.json(), n_url, checked=now, adr_per_share=True)
@@ -483,7 +562,7 @@ def _process_stock(stock, item, *, now, limiter, yahoo_cookies, yahoo_crumb, thr
         jp_code = stock.symbol.removesuffix(".T").lower()
         sa_url = f"https://stockanalysis.com/quote/tyo/{jp_code}/forecast/"
 
-    sa_resp = _request_with_retry(sess, limiter, sa_url)
+    sa_resp = _request_with_retry(sess, limiter, sa_url, breaker=breaker)
     if sa_resp is not None:
         sa_data = parse_stock_analysis_html(sa_resp.text, sa_url, checked=now)
         if sa_data and sa_data.get("currency") == stock.currency and sa_data.get("years"):
@@ -500,7 +579,7 @@ def _process_stock(stock, item, *, now, limiter, yahoo_cookies, yahoo_crumb, thr
             f"https://query2.finance.yahoo.com/v10/finance/quoteSummary/{stock.symbol}"
             f"?modules=defaultKeyStatistics,financialData,balanceSheetHistoryQuarterly,earningsTrend&crumb={yahoo_crumb}"
         )
-        qs_resp = _request_with_retry(sess, limiter, qs_url)
+        qs_resp = _request_with_retry(sess, limiter, qs_url, breaker=breaker)
         if qs_resp is not None:
             try:
                 yf_forecasts, bps, bday, bcurr, bsrc, ttm_metrics = parse_yahoo_summary(
@@ -524,7 +603,15 @@ def _process_stock(stock, item, *, now, limiter, yahoo_cookies, yahoo_crumb, thr
         2027 not in forecasts or forecasts[2027].eps is None or 2028 not in forecasts or forecasts[2028].eps is None
     ):
         n_url = f"https://api.nasdaq.com/api/analyst/{stock.symbol}/earnings-forecast"
-        n_resp = _request_with_retry(sess, limiter, n_url, headers=nasdaq_headers)
+        n_resp = _request_with_retry(
+            sess,
+            limiter,
+            n_url,
+            headers=nasdaq_headers,
+            breaker=breaker,
+            attempts=2,
+            timeout=NASDAQ_FALLBACK_TIMEOUT,
+        )
         if n_resp is not None:
             try:
                 ndaq = parse_nasdaq_yearly(n_resp.json(), n_url, checked=now, adr_per_share=False)
@@ -541,6 +628,7 @@ def _process_stock(stock, item, *, now, limiter, yahoo_cookies, yahoo_crumb, thr
 def collect_free_consensus(stocks, data_by_symbol, *, now, max_workers=4, state=None, http_factory=requests.Session):
     """Fetch free hybrid US/Japan forecasts, BPS, and TTM/target metrics across stocks."""
     limiter = HostRateLimiter()
+    breaker = HostCircuitBreaker()
     yahoo_cookies, yahoo_crumb = _yahoo_session(limiter, http_factory=http_factory)
     thread_local = threading.local()
 
@@ -566,6 +654,7 @@ def collect_free_consensus(stocks, data_by_symbol, *, now, max_workers=4, state=
                 yahoo_crumb=yahoo_crumb,
                 thread_local=thread_local,
                 http_factory=http_factory,
+                breaker=breaker,
             ): stock
             for stock in stocks
         }
@@ -628,6 +717,8 @@ def collect_free_consensus(stocks, data_by_symbol, *, now, max_workers=4, state=
         state["ev_ebitda_verified"] = ev_ebitda_verified
         state["roe_verified"] = roe_verified
         state["target_verified"] = target_verified
+        if breaker.opened_hosts():
+            state["consensus_circuit_opened"] = breaker.opened_hosts()
     return results
 
 

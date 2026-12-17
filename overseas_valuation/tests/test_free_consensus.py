@@ -1,8 +1,14 @@
 from datetime import date, datetime
 import unittest
+from unittest.mock import Mock
+
+import requests
 
 from overseas_valuation.data import KST, Forecast, ReportData, Stock
 from overseas_valuation.free_consensus import (
+    HostCircuitBreaker,
+    HostRateLimiter,
+    _request_with_retry,
     parse_ifis_html,
     parse_nasdaq_yearly,
     parse_scaled,
@@ -165,6 +171,45 @@ class FreeConsensusParserTests(unittest.TestCase):
         res = evaluate_adequacy([nvda, tel], data)
         self.assertFalse(res["adequacy_passed"])
         self.assertIn("JPN FY27 EPS 0/1", res["adequacy_reason"])
+
+    def test_host_circuit_breaker_trips_only_on_consecutive_failures(self):
+        limiter = HostRateLimiter(intervals={})
+        breaker = HostCircuitBreaker(failure_threshold=3)
+        session = Mock()
+        ok_resp = Mock(status_code=200)
+        not_found = Mock(status_code=404)
+
+        nasdaq_url = "https://api.nasdaq.com/api/analyst/NVDA/earnings-forecast"
+        sa_url = "https://stockanalysis.com/stocks/nvda/forecast/"
+
+        # 2 timeouts then 1 HTTP 404 (reachable) -> resets streak, circuit remains closed.
+        session.get.side_effect = [requests.ReadTimeout("timeout"), requests.ReadTimeout("timeout"), not_found]
+        self.assertIsNone(_request_with_retry(session, limiter, nasdaq_url, breaker=breaker, attempts=1))
+        self.assertIsNone(_request_with_retry(session, limiter, nasdaq_url, breaker=breaker, attempts=1))
+        self.assertIsNone(_request_with_retry(session, limiter, nasdaq_url, breaker=breaker, attempts=1))
+        self.assertEqual(breaker.opened_hosts(), [])
+
+        # 3 consecutive timeouts on api.nasdaq.com -> trips breaker ONLY for api.nasdaq.com.
+        session.get.reset_mock()
+        session.get.side_effect = [
+            requests.ReadTimeout("t1"),
+            requests.ReadTimeout("t2"),
+            requests.ReadTimeout("t3"),
+        ]
+        for _ in range(3):
+            self.assertIsNone(_request_with_retry(session, limiter, nasdaq_url, breaker=breaker, attempts=1))
+        self.assertEqual(breaker.opened_hosts(), ["api.nasdaq.com"])
+
+        # 4th Nasdaq call performs 0 HTTP requests; Stock Analysis still succeeds.
+        calls_before = session.get.call_count
+        self.assertIsNone(_request_with_retry(session, limiter, nasdaq_url, breaker=breaker, attempts=1))
+        self.assertEqual(session.get.call_count, calls_before)
+
+        session.get.side_effect = [ok_resp]
+        self.assertIs(
+            _request_with_retry(session, limiter, sa_url, breaker=breaker, attempts=1),
+            ok_resp,
+        )
 
 
 if __name__ == "__main__":
