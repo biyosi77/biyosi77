@@ -233,6 +233,47 @@ class OverseasReportTest(unittest.TestCase):
             self.assertEqual([r[17] for r in ranked], sorted(r[17] for r in ranked))
             self.assertEqual(sheet["X9"].value, 20)
 
+    def test_saturday_cutoff_and_sessions(self):
+        try:
+            import exchange_calendars
+        except ImportError:
+            self.skipTest("requires the exchange calendar dependencies")
+        saturday = date(2026, 12, 19)
+        friday = date(2026, 12, 18)
+        thursday = date(2026, 12, 17)
+        sat_cutoff = report_cutoff(saturday)
+        fri_cutoff = report_cutoff(friday)
+        self.assertEqual(sat_cutoff, datetime(2026, 12, 19, 7, 30, tzinfo=KST))
+        self.assertEqual(fri_cutoff, datetime(2026, 12, 18, 16, 25, tzinfo=KST))
+        self.assertEqual(sessions("USA", sat_cutoff)[0], friday)
+        self.assertEqual(sessions("JPN", sat_cutoff)[0], friday)
+        self.assertEqual(sessions("USA", fri_cutoff)[0], thursday)
+
+    def test_sunday_scheduled_skipped_but_saturday_allowed(self):
+        saturday = date(2026, 12, 19)
+        sunday = date(2026, 12, 20)
+        with tempfile.TemporaryDirectory() as work, patch.dict(os.environ, {
+            "OUTPUT_DIR": work, "GITHUB_EVENT_NAME": "schedule", "REPORT_DATE": sunday.isoformat()
+        }, clear=True), patch("overseas_valuation.run.datetime") as clock:
+            clock.now.return_value = datetime(2026, 12, 20, 17, 0, tzinfo=KST)
+            clock.combine.side_effect = datetime.combine
+            run()
+            self.assertIn("outside_schedule_day", (Path(work) / "run.json").read_text(encoding="utf-8"))
+
+        with tempfile.TemporaryDirectory() as work, patch.dict(os.environ, {
+            "OUTPUT_DIR": work, "GITHUB_EVENT_NAME": "schedule", "REPORT_DATE": saturday.isoformat()
+        }, clear=True), patch("overseas_valuation.run.datetime") as clock, patch(
+            "overseas_valuation.run.sessions", return_value=(date(2026, 12, 18), date(2026, 12, 17))
+        ), patch("overseas_valuation.run.collect_prices") as prices, patch("overseas_valuation.run.Telegram") as telegram:
+            clock.now.return_value = datetime(2026, 12, 19, 8, 30, tzinfo=KST)
+            clock.combine.side_effect = datetime.combine
+            run()
+            run_json = (Path(work) / "run.json").read_text(encoding="utf-8")
+            self.assertIn('"status": "no_new_market_session"', run_json)
+            self.assertIn("2026-12-19T07:30:00+09:00", run_json)
+            prices.assert_not_called()
+            telegram.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

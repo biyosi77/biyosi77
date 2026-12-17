@@ -4,6 +4,8 @@ on:
   schedule:
     # 11:30 UTC is 20:30 Asia/Seoul, Monday through Friday (Apps Script dispatches 20:00-20:30 KST).
     - cron: '30 11 * * 1-5'
+    # 23:30 UTC Friday is 08:30 Asia/Seoul Saturday (Apps Script dispatches 08:00-08:30 KST Saturday after US Friday close).
+    - cron: '30 23 * * 5'
   workflow_dispatch:
     inputs:
       kis_preview:

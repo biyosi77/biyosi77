@@ -36,7 +36,7 @@ def prior_workday(day):
 
 
 def report_cutoff(day):
-    return datetime.combine(day,time(16,25),KST)
+    return datetime.combine(day, time(7, 30) if day.weekday() == 5 else time(16, 25), KST)
 
 
 def log(path, state):
@@ -132,8 +132,8 @@ def run():
         cutoff = report_cutoff(day)
         state["cutoff_kst"] = cutoff.isoformat()
         if cutoff > now:
-            raise DataError("시세 기준시각 16:25 KST 전")
-        if scheduled and day.weekday() >= 5:
+            raise DataError(f"시세 기준시각 {cutoff:%H:%M} KST 전")
+        if scheduled and day.weekday() >= 6:
             state["status"] = "outside_schedule_day"
             return
         universe, mapping = manifest()
@@ -144,7 +144,8 @@ def run():
         preceding_cutoff = report_cutoff(prior_workday(day))
         markets = sorted({stock.nation for stock in stocks})
         dates = {market:sessions(market,cutoff) for market in markets}
-        if scheduled and all(pair[0]==sessions(market,preceding_cutoff)[0] for market,pair in dates.items()):
+        auto_run = scheduled or dispatch_source == "apps_script"
+        if auto_run and all(pair[0]==sessions(market,preceding_cutoff)[0] for market,pair in dates.items()):
             state["status"] = "no_new_market_session"
             return
         state["local_sessions"] = {market:pair[0].isoformat() for market,pair in dates.items()}
@@ -207,7 +208,7 @@ def run():
             label = ""
         confirmed = len(data) - len(no_price)
         caption = (f"{'[테스트] ' if test_send else ''}{label}미국·일본 밸류에이션 {day.isoformat()}\n"
-                   f"16:25 KST 기준 최근 완료 정규장 · KIS\n"
+                   f"{cutoff:%H:%M} KST 기준 최근 완료 정규장 · KIS\n"
                    f"종가 {confirmed}/{len(data)} · 거래량 미확인 {missing_volume}\n"
                    f"FY27 EPS {fy27_eps}/{len(data)} · FY28 EPS {fy28_eps}/{len(data)} · 매출 {fy27_rev}/{len(data)}{extra}")
         claim = ledger.claim(key,force=resend)

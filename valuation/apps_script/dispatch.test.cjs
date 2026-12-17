@@ -51,7 +51,8 @@ function environment({ timestamp = '2026-12-11 5 2000', ledger = 404, overseasLe
         return response(next);
       }
       assert.match(url, /\/runs\?branch=main&per_page=100&created=/);
-      assert.match(decodeURIComponent(url), /created=>=2026-12-10T15:00:00Z$/);
+      const expectedCreated = new Date(timestamp.split(' ')[0] + 'T00:00:00+09:00').toISOString().slice(0, 19) + 'Z';
+      assert.equal(decodeURIComponent(url.split('created=')[1]), '>=' + expectedCreated);
       const runs = url.includes('overseas-valuation.yml')
         ? overseasRuns
         : url.includes('valuation-recovery.yml') ? recoveryRuns : mainRuns;
@@ -73,7 +74,7 @@ function environment({ timestamp = '2026-12-11 5 2000', ledger = 404, overseasLe
 }
 
 test('weekends and times outside the dispatch window make no GitHub requests', () => {
-  for (const timestamp of ['2026-12-11 5 1959', '2026-12-11 5 2030', '2026-12-12 6 2005']) {
+  for (const timestamp of ['2026-12-11 5 1959', '2026-12-11 5 2030', '2026-12-12 6 0805', '2026-12-12 6 2005']) {
     const env = environment({ timestamp });
     assert.equal(env.run(), 'outside_window');
     assert.equal(env.calls.length, 0);
@@ -158,11 +159,27 @@ test('clearValuationDispatchLock resets the daily dispatch lock', () => {
 });
 
 test('overseas dispatch checks overseas ledger, suppresses active runs, and dispatches apps_script', () => {
-  for (const timestamp of ['2026-12-11 5 1959', '2026-12-11 5 2030', '2026-12-12 6 2005']) {
+  for (const timestamp of [
+    '2026-12-11 5 1959',
+    '2026-12-11 5 2030',
+    '2026-12-12 6 0759',
+    '2026-12-12 6 0830',
+    '2026-12-12 6 2005',
+    '2026-12-13 7 0805',
+  ]) {
     const out = environment({ timestamp });
     assert.equal(out.runOverseas(), 'outside_window');
     assert.equal(out.calls.length, 0);
   }
+  const satEnv = environment({ timestamp: '2026-12-12 6 0805', dispatch: 204 });
+  assert.equal(satEnv.runOverseas(), 'requested');
+  assert.deepEqual(JSON.parse(satEnv.calls[2].options.payload), {
+    ref: 'main',
+    inputs: {
+      kis_preview: 'off', report_date: '2026-12-12', dry_run: 'false',
+      test_send: 'false', resend: 'false', dispatch_source: 'apps_script',
+    },
+  });
   const sent = environment({ overseasLedger: 200 });
   assert.equal(sent.runOverseas(), 'ledger_record_exists');
   assert.match(sent.calls[0].url, /overseas_20261211\.json\?ref=valuation-delivery-ledger$/);

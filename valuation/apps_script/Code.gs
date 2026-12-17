@@ -59,8 +59,19 @@ function checkWorkflowConnection_(workflowFile, okMessage) {
   console.info(okMessage);
 }
 
+function isDomesticWindow_(weekday, clock) {
+  return weekday >= 1 && weekday <= 5 && clock >= '2000' && clock < '2030';
+}
+
+function isOverseasWindow_(weekday, clock) {
+  if (weekday >= 1 && weekday <= 5) return clock >= '2000' && clock < '2030';
+  if (weekday === 6) return clock >= '0800' && clock < '0830';
+  return false;
+}
+
 function dispatchValuationClose() {
   return dispatchWindow_({
+    isInWindow: isDomesticWindow_,
     attemptProperty: VALUATION_ATTEMPT_PROPERTY,
     ledgerKeyForDay: (day) => day.replace(/-/g, '') + '_close',
     workflowsToCheck: VALUATION_WORKFLOWS,
@@ -75,6 +86,7 @@ function dispatchValuationClose() {
 
 function dispatchOverseasValuation() {
   return dispatchWindow_({
+    isInWindow: isOverseasWindow_,
     attemptProperty: OVERSEAS_ATTEMPT_PROPERTY,
     ledgerKeyForDay: (day) => 'overseas_' + day.replace(/-/g, ''),
     workflowsToCheck: [OVERSEAS_WORKFLOW],
@@ -88,9 +100,10 @@ function dispatchOverseasValuation() {
 }
 
 function dispatchWindow_(config) {
-  const [day, weekday, clock] = Utilities.formatDate(
+  const [day, weekdayText, clock] = Utilities.formatDate(
     new Date(), VALUATION_TIME_ZONE, 'yyyy-MM-dd u HHmm').split(' ');
-  if (Number(weekday) > 5 || clock < '2000' || clock >= '2030') return 'outside_window';
+  const weekday = Number(weekdayText);
+  if (!config.isInWindow(weekday, clock)) return 'outside_window';
 
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(10000)) return 'already_checking';
