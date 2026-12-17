@@ -114,6 +114,89 @@ class OverseasArchiveTests(unittest.TestCase):
                 code = main()
             self.assertEqual(code, 1)
 
+    def test_main_backfills_notion_from_drive_when_already_sent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out"
+            out.mkdir()
+            dummy = Path(tmp) / "src.xlsx"
+            _write_dummy_xlsx(dummy)
+            xlsx_bytes = dummy.read_bytes()
+            (out / "run.json").write_text(
+                json.dumps(
+                    {
+                        "report_date": "2026-12-17",
+                        "dry_run": False,
+                        "test_send": False,
+                        "status": "already_sent",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with patch.dict(
+                os.environ,
+                {
+                    "OUTPUT_DIR": str(out),
+                    "VALUATION_GOOGLE_OAUTH": "{}",
+                    "VALUATION_NOTION_TOKEN": "tok",
+                    "OVERSEAS_NOTION_DATA_SOURCE_ID": "00000000-0000-0000-0000-000000000001",
+                },
+                clear=True,
+            ), patch(
+                "overseas_valuation.archive.fetch_drive_archive",
+                return_value=(xlsx_bytes, "https://drive.google.com/file/d/xyz/view"),
+            ) as fetch, patch("overseas_valuation.archive.archive_notion") as ntn, patch(
+                "sys.argv", ["archive"]
+            ):
+                code = main()
+            self.assertEqual(code, 0)
+            fetch.assert_called_once()
+            self.assertEqual(fetch.call_args.args[1], "overseas_valuation_20261217.xlsx")
+            self.assertEqual(fetch.call_args.kwargs["folder_key"], FOLDER_KEY)
+            ntn.assert_called_once()
+            self.assertEqual(ntn.call_args.args[1], Path("overseas_valuation_20261217.xlsx"))
+            self.assertEqual(ntn.call_args.args[2], xlsx_bytes)
+            self.assertEqual(ntn.call_args.args[3], "2026-12-17")
+            self.assertEqual(ntn.call_args.args[5], "00000000-0000-0000-0000-000000000001")
+            self.assertEqual(ntn.call_args.args[6], "https://drive.google.com/file/d/xyz/view")
+            audit = json.loads((out / "archive.json").read_text(encoding="utf-8"))
+            self.assertEqual(audit["status"], "saved")
+            self.assertEqual(audit["drive"]["status"], "existing_verified")
+            self.assertEqual(audit["notion"]["status"], "saved")
+
+    def test_main_skips_backfill_when_test_send_is_true(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out"
+            out.mkdir()
+            (out / "run.json").write_text(
+                json.dumps(
+                    {
+                        "report_date": "2026-12-17",
+                        "dry_run": False,
+                        "test_send": True,
+                        "status": "already_sent",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with patch.dict(
+                os.environ,
+                {
+                    "OUTPUT_DIR": str(out),
+                    "VALUATION_GOOGLE_OAUTH": "{}",
+                    "VALUATION_NOTION_TOKEN": "tok",
+                    "OVERSEAS_NOTION_DATA_SOURCE_ID": "00000000-0000-0000-0000-000000000001",
+                },
+                clear=True,
+            ), patch("overseas_valuation.archive.fetch_drive_archive") as fetch, patch(
+                "overseas_valuation.archive.archive_notion"
+            ) as ntn, patch("sys.argv", ["archive"]):
+                code = main()
+            self.assertEqual(code, 0)
+            fetch.assert_not_called()
+            ntn.assert_not_called()
+            audit = json.loads((out / "archive.json").read_text(encoding="utf-8"))
+            self.assertEqual(audit["status"], "skipped_no_report")
+
 
 if __name__ == "__main__":
     unittest.main()

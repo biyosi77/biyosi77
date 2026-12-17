@@ -116,6 +116,48 @@ def archive_drive(
     return saved.get("webViewLink") or f"https://drive.google.com/file/d/{saved['id']}/view"
 
 
+def fetch_drive_archive(session, filename, credential, *, folder_key="krx-valuation-folder-v1"):
+    client = json.loads(credential)
+    token = request(session, "POST", GOOGLE_TOKEN, "Google authentication", attempts=3, data={
+        "grant_type": "refresh_token", **{k: client[k] for k in ("client_id", "client_secret", "refresh_token")},
+    })["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+    folder = find_drive_file(session, headers, folder_key, mime_type="application/vnd.google-apps.folder")
+    if folder is None:
+        return None, None
+    saved = find_drive_file(session, headers, filename, folder["id"])
+    if saved is None:
+        return None, None
+    data = None
+    for attempt in range(3):
+        try:
+            response = session.request(
+                "GET",
+                f"{DRIVE}/files/{saved['id']}",
+                timeout=(5, 25),
+                headers=headers,
+                params={"alt": "media"},
+            )
+        except requests.RequestException:
+            status = None
+        else:
+            status = response.status_code
+            if 200 <= status < 300:
+                data = response.content
+                break
+        if attempt == 2 or status not in (None, 429, 500, 502, 503, 504):
+            reason = f"HTTP {status}" if status else "network response not confirmed"
+            raise ArchiveError(f"Drive download: {reason}")
+        delay = response.headers.get("Retry-After", "") if status else ""
+        time.sleep(min(10, int(delay)) if delay.isdigit() else 2 ** attempt)
+    if data is None or len(data) > MAX_UPLOAD:
+        raise ArchiveError("Drive archive workbook exceeds maximum supported size")
+    if saved.get("md5Checksum") and saved.get("md5Checksum") != hashlib.md5(data, usedforsecurity=False).hexdigest():
+        raise ArchiveError("Drive downloaded workbook checksum mismatch")
+    drive_url = saved.get("webViewLink") or f"https://drive.google.com/file/d/{saved['id']}/view"
+    return data, drive_url
+
+
 def parse_notion_id(raw):
     text = str(raw or "").strip()
     try:

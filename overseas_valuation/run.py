@@ -137,7 +137,13 @@ def run():
     test_send = not scheduled and os.getenv("TEST_SEND","true") != "false"
     resend = not scheduled and os.getenv("RESEND","false") == "true"
     dispatch_source = os.getenv("DISPATCH_SOURCE", "")
-    state = {"report_date":raw_day,"dry_run":dry_run,"status":"started","price_source":"KIS"}
+    state = {
+        "report_date": raw_day,
+        "dry_run": dry_run,
+        "test_send": test_send,
+        "status": "started",
+        "price_source": "KIS",
+    }
     if dispatch_source:
         state["dispatch_source"] = dispatch_source
     telegram = None

@@ -11,6 +11,7 @@ from valuation.archive import (
     ArchiveError,
     archive_drive,
     archive_notion,
+    fetch_drive_archive,
     parse_notion_id,
     report_from_run,
     request,
@@ -238,3 +239,33 @@ def test_notion_resolves_page_with_inline_child_database():
     ]
     with pytest.raises(ArchiveError, match="no inline database"):
         archive_notion(session, REPORT, DATA, "2026-12-08", "token", page_url, drive_url)
+
+
+def test_fetch_drive_archive_downloads_and_verifies_md5():
+    session = Mock()
+    credential = json.dumps({"client_id": "id", "client_secret": "secret", "refresh_token": "refresh"})
+    saved = {
+        "id": "saved-file",
+        "md5Checksum": hashlib.md5(DATA, usedforsecurity=False).hexdigest(),
+        "webViewLink": "https://drive.google.com/file/d/saved-file/view",
+    }
+    session.request.side_effect = [
+        reply(200, {"access_token": "access"}),
+        reply(200, {"files": [{"id": "folder"}]}),
+        reply(200, {"files": [saved]}),
+        Mock(status_code=200, content=DATA),
+    ]
+    downloaded, url = fetch_drive_archive(session, REPORT.name, credential)
+    assert downloaded == DATA
+    assert url == saved["webViewLink"]
+    assert session.request.call_args_list[3].kwargs["params"] == {"alt": "media"}
+
+    session.request.reset_mock()
+    session.request.side_effect = [
+        reply(200, {"access_token": "access"}),
+        reply(200, {"files": [{"id": "folder"}]}),
+        reply(200, {"files": [saved]}),
+        Mock(status_code=200, content=b"tampered bytes"),
+    ]
+    with pytest.raises(ArchiveError, match="checksum mismatch"):
+        fetch_drive_archive(session, REPORT.name, credential)

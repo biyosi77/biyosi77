@@ -2,6 +2,7 @@
 
 import argparse
 from datetime import datetime
+import io
 import json
 import os
 from pathlib import Path
@@ -10,7 +11,7 @@ from zipfile import is_zipfile
 
 import requests
 
-from valuation.archive import ArchiveError, MAX_UPLOAD, archive_drive, archive_notion
+from valuation.archive import ArchiveError, MAX_UPLOAD, archive_drive, archive_notion, fetch_drive_archive
 
 from .data import KST
 
@@ -34,6 +35,24 @@ def report_from_run(folder, report_output_dir=None):
     return folder / name
 
 
+def already_sent_day_from_run(folder):
+    log = folder / "run.json"
+    if not log.is_file():
+        return None
+    metadata = json.loads(log.read_text(encoding="utf-8"))
+    if (
+        metadata.get("status") != "already_sent"
+        or metadata.get("dry_run") is not False
+        or metadata.get("test_send") is not False
+    ):
+        return None
+    raw_day = str(metadata.get("report_date") or "").strip()
+    if not raw_day:
+        return None
+    datetime.strptime(raw_day, "%Y-%m-%d")
+    return raw_day
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--file", type=Path, help="Retry archive using an already verified overseas workbook")
@@ -53,6 +72,58 @@ def main():
     try:
         report = args.file or report_from_run(folder, os.getenv("REPORT_OUTPUT_DIR"))
         if report is None:
+            backfill_day = None if args.file is not None else already_sent_day_from_run(folder)
+            source_id = (os.getenv("OVERSEAS_NOTION_DATA_SOURCE_ID") or "").strip()
+            if backfill_day and source_id:
+                filename = f"overseas_valuation_{backfill_day.replace('-', '')}.xlsx"
+                with requests.Session() as session:
+                    try:
+                        data, drive_url = fetch_drive_archive(
+                            session,
+                            filename,
+                            os.environ["VALUATION_GOOGLE_OAUTH"],
+                            folder_key=FOLDER_KEY,
+                        )
+                    except (ArchiveError, ValueError, KeyError, TypeError) as exc:
+                        reason = str(exc) if isinstance(exc, ArchiveError) else type(exc).__name__
+                        print(f"::error::Google Drive overseas backfill lookup failed ({reason})")
+                        audit["file"] = filename
+                        audit["drive"] = {
+                            "status": "failed",
+                            "finished_at": datetime.now(KST).isoformat(timespec="seconds"),
+                        }
+                        return finish("failed", 1)
+                    if data is None:
+                        print("Archive skipped: no verified production overseas report in Drive")
+                        return finish("skipped_no_report", 0)
+                    if not is_zipfile(io.BytesIO(data)) or len(data) > MAX_UPLOAD:
+                        raise ArchiveError("Drive backfill archive is not a valid workbook")
+                    audit["file"] = filename
+                    audit["drive"] = {
+                        "status": "existing_verified",
+                        "finished_at": datetime.now(KST).isoformat(timespec="seconds"),
+                    }
+                    notion_status = "saved"
+                    try:
+                        archive_notion(
+                            session,
+                            Path(filename),
+                            data,
+                            backfill_day,
+                            os.environ["VALUATION_NOTION_TOKEN"],
+                            source_id,
+                            drive_url,
+                        )
+                        print("Notion: overseas archive verified (backfilled from Drive)")
+                    except (ArchiveError, ValueError, KeyError, TypeError) as exc:
+                        notion_status = "failed"
+                        reason = str(exc) if isinstance(exc, ArchiveError) else type(exc).__name__
+                        print(f"::error::Notion overseas archive failed ({reason})")
+                    audit["notion"] = {
+                        "status": notion_status,
+                        "finished_at": datetime.now(KST).isoformat(timespec="seconds"),
+                    }
+                    return finish("saved" if notion_status == "saved" else "failed", int(notion_status != "saved"))
             print("Archive skipped: no verified production overseas report in this run")
             return finish("skipped_no_report", 0)
         name = REPORT_NAME.fullmatch(report.name)
