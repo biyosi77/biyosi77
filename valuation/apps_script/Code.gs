@@ -3,6 +3,8 @@ const VALUATION_TIME_ZONE = 'Asia/Seoul';
 const VALUATION_WORKFLOWS = ['valuation.yml', 'valuation-recovery.yml'];
 const VALUATION_TOKEN_PROPERTY = 'VALUATION_GITHUB_TOKEN';
 const VALUATION_ATTEMPT_PROPERTY = 'VALUATION_LAST_DISPATCH_DATE';
+const OVERSEAS_WORKFLOW = 'overseas-valuation.yml';
+const OVERSEAS_ATTEMPT_PROPERTY = 'OVERSEAS_LAST_DISPATCH_DATE';
 const VALUATION_RETRYABLE_STATUSES = [429, 500, 502, 503, 504];
 
 function clearValuationDispatchLock() {
@@ -10,59 +12,111 @@ function clearValuationDispatchLock() {
   console.info('Cleared ' + VALUATION_ATTEMPT_PROPERTY + '.');
 }
 
+function clearOverseasDispatchLock() {
+  PropertiesService.getScriptProperties().deleteProperty(OVERSEAS_ATTEMPT_PROPERTY);
+  console.info('Cleared ' + OVERSEAS_ATTEMPT_PROPERTY + '.');
+}
+
 function installValuationTrigger() {
   checkValuationConnection();
+  installTriggerIfMissing_('dispatchValuationClose');
+}
+
+function installOverseasTrigger() {
+  checkOverseasConnection();
+  installTriggerIfMissing_('dispatchOverseasValuation');
+}
+
+function installAllValuationTriggers() {
+  installValuationTrigger();
+  installOverseasTrigger();
+}
+
+function installTriggerIfMissing_(handlerName) {
   const hasTrigger = ScriptApp.getProjectTriggers().some(
-    (trigger) => trigger.getHandlerFunction() === 'dispatchValuationClose');
+    (trigger) => trigger.getHandlerFunction() === handlerName);
   if (!hasTrigger) {
-    ScriptApp.newTrigger('dispatchValuationClose').timeBased().everyMinutes(5).create();
+    ScriptApp.newTrigger(handlerName).timeBased().everyMinutes(5).create();
   }
 }
 
 function checkValuationConnection() {
+  return checkWorkflowConnection_('valuation.yml', 'GitHub valuation workflow is active.');
+}
+
+function checkOverseasConnection() {
+  return checkWorkflowConnection_(OVERSEAS_WORKFLOW, 'GitHub overseas valuation workflow is active.');
+}
+
+function checkWorkflowConnection_(workflowFile, okMessage) {
   const token = valuationToken_(PropertiesService.getScriptProperties());
-  const response = valuationRequest_(token, '/actions/workflows/valuation.yml');
+  const response = valuationRequest_(token, '/actions/workflows/' + workflowFile);
   if (response.getResponseCode() !== 200) {
     throw new Error('GitHub workflow read failed: HTTP ' + response.getResponseCode());
   }
   const workflow = JSON.parse(response.getContentText());
   if (workflow.state !== 'active') throw new Error('GitHub valuation workflow is not active');
-  console.info('GitHub valuation workflow is active.');
+  console.info(okMessage);
 }
 
 function dispatchValuationClose() {
+  return dispatchWindow_({
+    attemptProperty: VALUATION_ATTEMPT_PROPERTY,
+    ledgerKeyForDay: (day) => day.replace(/-/g, '') + '_close',
+    workflowsToCheck: VALUATION_WORKFLOWS,
+    dispatchWorkflow: 'valuation.yml',
+    inputsForDay: (day) => ({
+      trade_date: day, slot: 'close', dry_run: 'false', test_send: 'false',
+      resend: 'false', dispatch_source: 'apps_script',
+    }),
+    label: 'valuation',
+  });
+}
+
+function dispatchOverseasValuation() {
+  return dispatchWindow_({
+    attemptProperty: OVERSEAS_ATTEMPT_PROPERTY,
+    ledgerKeyForDay: (day) => 'overseas_' + day.replace(/-/g, ''),
+    workflowsToCheck: [OVERSEAS_WORKFLOW],
+    dispatchWorkflow: OVERSEAS_WORKFLOW,
+    inputsForDay: (day) => ({
+      kis_preview: 'off', report_date: day, dry_run: 'false', test_send: 'false',
+      resend: 'false', dispatch_source: 'apps_script',
+    }),
+    label: 'overseas valuation',
+  });
+}
+
+function dispatchWindow_(config) {
   const [day, weekday, clock] = Utilities.formatDate(
     new Date(), VALUATION_TIME_ZONE, 'yyyy-MM-dd u HHmm').split(' ');
   if (Number(weekday) > 5 || clock < '2000' || clock >= '2030') return 'outside_window';
 
   const lock = LockService.getScriptLock();
-  if (!lock.tryLock(5000)) return 'already_checking';
+  if (!lock.tryLock(10000)) return 'already_checking';
   try {
     const properties = PropertiesService.getScriptProperties();
-    if (properties.getProperty(VALUATION_ATTEMPT_PROPERTY) === day) return 'already_requested';
+    if (properties.getProperty(config.attemptProperty) === day) return 'already_requested';
     const token = valuationToken_(properties);
-    if (valuationHasLedgerRecord_(token, day)) return 'ledger_record_exists';
-    if (VALUATION_WORKFLOWS.some((workflow) => valuationIsActive_(token, workflow, day))) {
+    if (hasLedgerKey_(token, config.ledgerKeyForDay(day))) return 'ledger_record_exists';
+    if (config.workflowsToCheck.some((workflow) => valuationIsActive_(token, workflow, day))) {
       return 'workflow_running';
     }
 
     // Record the attempt before POST so a lost response never causes a second dispatch.
-    properties.setProperty(VALUATION_ATTEMPT_PROPERTY, day);
-    const response = valuationRequest_(token, '/actions/workflows/valuation.yml/dispatches', {
+    properties.setProperty(config.attemptProperty, day);
+    const response = valuationRequest_(token, '/actions/workflows/' + config.dispatchWorkflow + '/dispatches', {
       ref: 'main',
-      inputs: {
-        trade_date: day, slot: 'close', dry_run: 'false', test_send: 'false',
-        resend: 'false', dispatch_source: 'apps_script',
-      },
+      inputs: config.inputsForDay(day),
     });
     const code = response.getResponseCode();
     if (code !== 200 && code !== 204) {
       if (VALUATION_RETRYABLE_STATUSES.includes(code)) {
-        properties.deleteProperty(VALUATION_ATTEMPT_PROPERTY);
+        properties.deleteProperty(config.attemptProperty);
       }
       throw new Error('GitHub valuation dispatch failed: HTTP ' + code);
     }
-    console.info('GitHub valuation dispatch accepted for ' + day);
+    console.info('GitHub ' + config.label + ' dispatch accepted for ' + day);
     return 'requested';
   } finally {
     lock.releaseLock();
@@ -70,7 +124,14 @@ function dispatchValuationClose() {
 }
 
 function valuationHasLedgerRecord_(token, day) {
-  const key = day.replace(/-/g, '') + '_close';
+  return hasLedgerKey_(token, day.replace(/-/g, '') + '_close');
+}
+
+function overseasHasLedgerRecord_(token, day) {
+  return hasLedgerKey_(token, 'overseas_' + day.replace(/-/g, ''));
+}
+
+function hasLedgerKey_(token, key) {
   const response = valuationRequest_(
     token, '/contents/valuation-sends/' + key + '.json?ref=valuation-delivery-ledger');
   const code = response.getResponseCode();

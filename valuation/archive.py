@@ -58,17 +58,25 @@ def find_drive_file(session, headers, key, parent):
     return next(iter(result["files"]), None)
 
 
-def archive_drive(session, report, data, credential):
+def archive_drive(
+    session,
+    report,
+    data,
+    credential,
+    *,
+    folder_key="krx-valuation-folder-v1",
+    folder_name="국내주식 밸류에이션 보관함",
+):
     client = json.loads(credential)
     token = request(session, "POST", GOOGLE_TOKEN, "Google authentication", attempts=3, data={
         "grant_type": "refresh_token", **{k: client[k] for k in ("client_id", "client_secret", "refresh_token")},
     })["access_token"]
     headers = {"Authorization": f"Bearer {token}"}
-    folder = find_drive_file(session, headers, "krx-valuation-folder-v1", "root")
+    folder = find_drive_file(session, headers, folder_key, "root")
     if folder is None:
         folder = request(session, "POST", f"{DRIVE}/files", "Drive create folder", headers=headers, json={
-            "name": "국내주식 밸류에이션 보관함", "mimeType": "application/vnd.google-apps.folder",
-            "appProperties": {"valuationArchiveKey": "krx-valuation-folder-v1"},
+            "name": folder_name, "mimeType": "application/vnd.google-apps.folder",
+            "appProperties": {"valuationArchiveKey": folder_key},
         })
     saved = find_drive_file(session, headers, report.name, folder["id"])
     if saved is None:

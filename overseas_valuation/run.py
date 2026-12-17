@@ -121,7 +121,10 @@ def run():
     dry_run = not scheduled and os.getenv("DRY_RUN","true") != "false"
     test_send = not scheduled and os.getenv("TEST_SEND","true") != "false"
     resend = not scheduled and os.getenv("RESEND","false") == "true"
+    dispatch_source = os.getenv("DISPATCH_SOURCE", "")
     state = {"report_date":raw_day,"dry_run":dry_run,"status":"started","price_source":"KIS"}
+    if dispatch_source:
+        state["dispatch_source"] = dispatch_source
     telegram = None
     claimed = False
     try:
@@ -186,6 +189,7 @@ def run():
         missing_volume = sum(item.volume is None for item in data.values())
         state.update(status="verified", file=file.name, missing_prices=len(no_price),
                      fy27_forecasts=len(fy27), fy27_net_income=net_count, fy27_operating_income=op_count,
+                     archive_ready=bool(not dry_run and not test_send and adequacy["adequacy_passed"]),
                      **adequacy)
         if dry_run:
             return

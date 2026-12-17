@@ -2,8 +2,8 @@ name: Overseas valuation
 
 on:
   schedule:
-    # 07:47 UTC is 16:47 Asia/Seoul, Monday through Friday.
-    - cron: '47 7 * * 1-5'
+    # 11:30 UTC is 20:30 Asia/Seoul, Monday through Friday (Apps Script dispatches 20:00-20:30 KST).
+    - cron: '30 11 * * 1-5'
   workflow_dispatch:
     inputs:
       kis_preview:
@@ -41,6 +41,11 @@ on:
         description: '이미 전송 또는 불명확 상태를 명시적으로 재전송'
         type: boolean
         default: false
+      dispatch_source:
+        description: '실행 요청 출처'
+        type: choice
+        default: 'manual'
+        options: ['manual', 'apps_script']
 
 permissions:
   contents: read
@@ -118,6 +123,7 @@ jobs:
       DRY_RUN: ${{ inputs.dry_run }}
       TEST_SEND: ${{ inputs.test_send }}
       RESEND: ${{ inputs.resend }}
+      DISPATCH_SOURCE: ${{ inputs.dispatch_source }}
       KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
       KIS_APP_SECRET: ${{ secrets.KIS_APP_SECRET }}
       OVERSEAS_CONSENSUS_URL: ${{ secrets.OVERSEAS_CONSENSUS_URL }}
@@ -139,17 +145,27 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -r overseas_valuation/requirements.txt
       - name: Validate overseas reporting
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && inputs.dispatch_source != 'apps_script'
         run: python -m unittest discover -s overseas_valuation/tests -v
       - name: Generate and validate the workbook
         env:
           REPORT_OUTPUT_DIR: ${{ runner.temp }}/overseas-valuation
         run: python -m overseas_valuation.run
+      - name: Archive the validated report in Drive and Notion
+        if: ${{ !cancelled() && vars.VALUATION_ARCHIVE_ENABLED == 'true' }}
+        env:
+          REPORT_OUTPUT_DIR: ${{ runner.temp }}/overseas-valuation
+          VALUATION_GOOGLE_OAUTH: ${{ secrets.VALUATION_GOOGLE_OAUTH }}
+          VALUATION_NOTION_TOKEN: ${{ secrets.VALUATION_NOTION_TOKEN }}
+          OVERSEAS_NOTION_DATA_SOURCE_ID: ${{ secrets.OVERSEAS_NOTION_DATA_SOURCE_ID }}
+        run: python -m overseas_valuation.archive
       - name: Preserve sanitized run status only
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: overseas-valuation-${{ github.run_id }}-${{ github.run_attempt }}
-          path: overseas-output/run.json
+          path: |
+            overseas-output/run.json
+            overseas-output/archive.json
           if-no-files-found: ignore
           retention-days: ${{ vars.VALUATION_ARTIFACT_DAYS || 30 }}

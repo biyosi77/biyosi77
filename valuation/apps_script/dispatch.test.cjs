@@ -6,8 +6,8 @@ const vm = require('node:vm');
 
 const source = readFileSync(join(__dirname, 'Code.gs'), 'utf8');
 
-function environment({ timestamp = '2026-12-11 5 2000', ledger = 404,
-  mainRuns = [], recoveryRuns = [], dispatch = 200, token = 'test-token' } = {}) {
+function environment({ timestamp = '2026-12-11 5 2000', ledger = 404, overseasLedger = 404,
+  mainRuns = [], recoveryRuns = [], overseasRuns = [], dispatch = 200, token = 'test-token' } = {}) {
   const values = new Map([['VALUATION_GITHUB_TOKEN', token]]);
   const calls = [];
   const triggers = [];
@@ -38,8 +38,11 @@ function environment({ timestamp = '2026-12-11 5 2000', ledger = 404,
     },
     UrlFetchApp: { fetch: (url, options) => {
       calls.push({ url, options });
+      if (url.includes('/contents/valuation-sends/overseas_')) return response(overseasLedger);
       if (url.includes('/contents/')) return response(ledger);
-      if (url.endsWith('/valuation.yml')) return response(200, { state: 'active' });
+      if (url.endsWith('/valuation.yml') || url.endsWith('/overseas-valuation.yml')) {
+        return response(200, { state: 'active' });
+      }
       if (url.endsWith('/dispatches')) {
         const next = Array.isArray(dispatch)
           ? dispatch[Math.min(dispatchIndex++, dispatch.length - 1)]
@@ -49,7 +52,9 @@ function environment({ timestamp = '2026-12-11 5 2000', ledger = 404,
       }
       assert.match(url, /\/runs\?branch=main&per_page=100&created=/);
       assert.match(decodeURIComponent(url), /created=>=2026-12-10T15:00:00Z$/);
-      const runs = url.includes('valuation-recovery.yml') ? recoveryRuns : mainRuns;
+      const runs = url.includes('overseas-valuation.yml')
+        ? overseasRuns
+        : url.includes('valuation-recovery.yml') ? recoveryRuns : mainRuns;
       return response(200, { workflow_runs: runs, total_count: runs.length });
     } },
   });
@@ -60,6 +65,10 @@ function environment({ timestamp = '2026-12-11 5 2000', ledger = 404,
     run: context.dispatchValuationClose,
     install: context.installValuationTrigger,
     clearLock: context.clearValuationDispatchLock,
+    runOverseas: context.dispatchOverseasValuation,
+    installOverseas: context.installOverseasTrigger,
+    installAll: context.installAllValuationTriggers,
+    clearOverseasLock: context.clearOverseasDispatchLock,
   };
 }
 
@@ -146,4 +155,51 @@ test('clearValuationDispatchLock resets the daily dispatch lock', () => {
   assert.equal(env.run(), 'already_requested');
   env.clearLock();
   assert.equal(env.run(), 'requested');
+});
+
+test('overseas dispatch checks overseas ledger, suppresses active runs, and dispatches apps_script', () => {
+  for (const timestamp of ['2026-12-11 5 1959', '2026-12-11 5 2030', '2026-12-12 6 2005']) {
+    const out = environment({ timestamp });
+    assert.equal(out.runOverseas(), 'outside_window');
+    assert.equal(out.calls.length, 0);
+  }
+  const sent = environment({ overseasLedger: 200 });
+  assert.equal(sent.runOverseas(), 'ledger_record_exists');
+  assert.match(sent.calls[0].url, /overseas_20261211\.json\?ref=valuation-delivery-ledger$/);
+
+  const running = environment({ overseasRuns: [{ status: 'in_progress' }] });
+  assert.equal(running.runOverseas(), 'workflow_running');
+
+  const env = environment({ dispatch: 204 });
+  assert.equal(env.runOverseas(), 'requested');
+  assert.equal(env.runOverseas(), 'already_requested');
+  assert.match(env.calls[2].url, /\/actions\/workflows\/overseas-valuation\.yml\/dispatches$/);
+  assert.deepEqual(JSON.parse(env.calls[2].options.payload), {
+    ref: 'main',
+    inputs: {
+      kis_preview: 'off', report_date: '2026-12-11', dry_run: 'false',
+      test_send: 'false', resend: 'false', dispatch_source: 'apps_script',
+    },
+  });
+});
+
+test('overseas lock rollback, non-retryable retention, and trigger installation work independently', () => {
+  const retryEnv = environment({ dispatch: [503, 204] });
+  assert.throws(retryEnv.runOverseas, /dispatch failed: HTTP 503/);
+  assert.equal(retryEnv.runOverseas(), 'requested');
+
+  const failEnv = environment({ dispatch: 422 });
+  assert.throws(failEnv.runOverseas, /dispatch failed: HTTP 422/);
+  assert.equal(failEnv.runOverseas(), 'already_requested');
+  failEnv.clearOverseasLock();
+  assert.equal(failEnv.runOverseas(), 'requested');
+
+  const env = environment();
+  env.installAll();
+  env.installOverseas();
+  assert.equal(env.triggers.length, 2);
+  assert.deepEqual(
+    env.triggers.map((t) => t.getHandlerFunction()),
+    ['dispatchValuationClose', 'dispatchOverseasValuation'],
+  );
 });
