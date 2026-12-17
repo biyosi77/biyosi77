@@ -53,10 +53,16 @@ def request(session, method, url, operation, *, attempts=1, accepted=(), **kwarg
         time.sleep(min(10, int(delay)) if delay.isdigit() else 2 ** attempt)
 
 
-def find_drive_file(session, headers, key, parent):
+def find_drive_file(session, headers, key, parent=None, *, mime_type=None):
+    terms = []
+    if parent:
+        terms.append(f"'{parent}' in parents")
+    if mime_type:
+        terms.append(f"mimeType = '{mime_type}'")
+    terms.append("trashed = false")
+    terms.append(f"appProperties has {{ key='valuationArchiveKey' and value='{key}' }}")
     result = request(session, "GET", f"{DRIVE}/files", "Drive lookup", attempts=3, headers=headers,
-                     params={"q": f"'{parent}' in parents and trashed = false and "
-                                  f"appProperties has {{ key='valuationArchiveKey' and value='{key}' }}",
+                     params={"q": " and ".join(terms),
                              "fields": "nextPageToken,files(id,webViewLink,md5Checksum)", "pageSize": 2})
     if len(result["files"]) > 1 or result.get("nextPageToken"):
         raise ArchiveError("Drive lookup: duplicate archive entries")
@@ -77,7 +83,12 @@ def archive_drive(
         "grant_type": "refresh_token", **{k: client[k] for k in ("client_id", "client_secret", "refresh_token")},
     })["access_token"]
     headers = {"Authorization": f"Bearer {token}"}
-    folder = find_drive_file(session, headers, folder_key, "root")
+    folder = find_drive_file(
+        session,
+        headers,
+        folder_key,
+        mime_type="application/vnd.google-apps.folder",
+    )
     if folder is None:
         folder = request(session, "POST", f"{DRIVE}/files", "Drive create folder", headers=headers, json={
             "name": folder_name, "mimeType": "application/vnd.google-apps.folder",

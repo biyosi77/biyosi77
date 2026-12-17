@@ -180,3 +180,26 @@ def test_notion_resolves_database_url_and_rejects_multi_data_source():
     ]
     with pytest.raises(ArchiveError, match="multiple data sources"):
         archive_notion(session, REPORT, DATA, "2026-12-08", "token", url, drive_url)
+
+
+def test_drive_folder_lookup_allows_moving_folder_out_of_root():
+    session = Mock()
+    credential = json.dumps({"client_id": "id", "client_secret": "secret", "refresh_token": "refresh"})
+    folder = {"id": "folder"}
+    saved = {
+        "id": "saved-file",
+        "md5Checksum": hashlib.md5(DATA, usedforsecurity=False).hexdigest(),
+        "webViewLink": "https://drive.google.com/file/d/saved-file/view",
+    }
+    session.request.side_effect = [
+        reply(200, {"access_token": "access"}),
+        reply(200, {"files": [folder]}),
+        reply(200, {"files": [saved]}),
+    ]
+    assert archive_drive(session, REPORT, DATA, credential) == saved["webViewLink"]
+    folder_q = session.request.call_args_list[1].kwargs["params"]["q"]
+    file_q = session.request.call_args_list[2].kwargs["params"]["q"]
+    assert "'root' in parents" not in folder_q
+    assert "mimeType = 'application/vnd.google-apps.folder'" in folder_q
+    assert "valuationArchiveKey" in folder_q
+    assert "'folder' in parents" in file_q
