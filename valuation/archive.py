@@ -22,6 +22,11 @@ DRIVE_UPLOAD = "https://www.googleapis.com/upload/drive/v3/files"
 GOOGLE_TOKEN = "https://oauth2.googleapis.com/token"
 NOTION = "https://api.notion.com/v1"
 REPORT_NAME = re.compile(r"valuation_(\d{8})_close\.xlsx")
+NOTION_ID_RE = re.compile(
+    r"(?:^|[^0-9a-fA-F])"
+    r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+    r"|[0-9a-fA-F]{32})$"
+)
 MAX_UPLOAD = 5 * 1024 * 1024
 
 
@@ -100,20 +105,60 @@ def archive_drive(
     return saved.get("webViewLink") or f"https://drive.google.com/file/d/{saved['id']}/view"
 
 
-def find_notion_page(session, headers, source, name):
-    found = request(session, "POST", f"{NOTION}/data_sources/{source}/query", "Notion lookup",
-                    attempts=3, headers=headers, json={
-                        "filter": {"property": "보고서", "title": {"equals": name}}, "page_size": 2,
-                    })
+def parse_notion_id(raw):
+    text = str(raw or "").strip()
+    try:
+        return UUID(text)
+    except ValueError:
+        pass
+    path = text.split("?", 1)[0].split("#", 1)[0].rstrip("/")
+    match = NOTION_ID_RE.search(path)
+    if not match:
+        raise ArchiveError("Notion data source or database ID is invalid")
+    return UUID(match.group(1))
+
+
+def _query_notion_pages(session, headers, source, name, *, accepted=()):
+    return request(
+        session,
+        "POST",
+        f"{NOTION}/data_sources/{source}/query",
+        "Notion lookup",
+        attempts=3,
+        accepted=accepted,
+        headers=headers,
+        json={"filter": {"property": "보고서", "title": {"equals": name}}, "page_size": 2},
+    )
+
+
+def _extract_single_page(found):
     if found.get("has_more") or len(found["results"]) > 1:
         raise ArchiveError("Notion lookup: duplicate archive entries")
     return next(iter(found["results"]), None)
 
 
+def find_notion_page(session, headers, source, name):
+    return _extract_single_page(_query_notion_pages(session, headers, source, name))
+
+
+def resolve_notion_source_and_page(session, headers, raw_source, name):
+    source = parse_notion_id(raw_source)
+    found = _query_notion_pages(session, headers, source, name, accepted=(404,))
+    if found is not None:
+        return source, _extract_single_page(found)
+    database = request(session, "GET", f"{NOTION}/databases/{source}", "Notion database lookup", attempts=3, headers=headers)
+    sources = database.get("data_sources") or []
+    if len(sources) == 1 and sources[0].get("id"):
+        resolved = UUID(sources[0]["id"])
+        return resolved, find_notion_page(session, headers, resolved, name)
+    if len(sources) > 1:
+        raise ArchiveError("Notion database has multiple data sources; set data_source_id directly")
+    raise ArchiveError("Notion database has no accessible data source")
+
+
 def archive_notion(session, report, data, day, token, source, drive_url):
-    source = UUID(source)
     headers = {"Authorization": f"Bearer {token}", "Notion-Version": "2025-09-03"}
-    page = find_notion_page(session, headers, source, report.name)
+    source, page = resolve_notion_source_and_page(session, headers, source, report.name)
     fingerprint = hashlib.sha256(data).hexdigest()
     properties = {}
     if page:

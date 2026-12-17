@@ -1,12 +1,20 @@
 import hashlib
 import json
 from pathlib import Path
+from uuid import UUID
 from unittest.mock import Mock
 
 import pytest
 
 from valuation import archive
-from valuation.archive import ArchiveError, archive_drive, archive_notion, report_from_run, request
+from valuation.archive import (
+    ArchiveError,
+    archive_drive,
+    archive_notion,
+    parse_notion_id,
+    report_from_run,
+    request,
+)
 from valuation.job_summary import render
 
 
@@ -132,3 +140,43 @@ def test_summary_distinguishes_delivery_and_archive_results():
     assert "| Notion 보관 | 실패" in summary
     assert "사전 테스트에서 중단" in render({}, {}, tests_outcome="failure")
     assert "건너뜀 · 이미 전송 완료" in render({"status": "duplicate_blocked", "ledger_status": "sent"}, {})
+
+
+def test_parse_notion_id_accepts_uuid_hex_and_url():
+    raw_hex = "0123456789abcdef0123456789abcdef"
+    expected = UUID(raw_hex)
+    assert parse_notion_id(DATA_SOURCE_ID) == UUID(DATA_SOURCE_ID)
+    assert parse_notion_id(raw_hex) == expected
+    url = f"https://www.notion.so/myworkspace/해외주식-{raw_hex}?v=ffffffffffffffffffffffffffffffff"
+    assert parse_notion_id(url) == expected
+    with pytest.raises(ArchiveError, match="invalid"):
+        parse_notion_id("not-a-notion-id")
+
+
+def test_notion_resolves_database_url_and_rejects_multi_data_source():
+    db_hex = "0123456789abcdef0123456789abcdef"
+    db_uuid = str(UUID(db_hex))
+    url = f"https://www.notion.so/myworkspace/{db_hex}?v=ffffffffffffffffffffffffffffffff"
+    drive_url = "https://drive.google.com/file/d/verified/view"
+    session = Mock()
+    session.request.side_effect = [
+        reply(404),
+        reply(200, {"data_sources": [{"id": DATA_SOURCE_ID}]}),
+        reply(200, {"results": []}),
+        reply(200, {"id": "upload"}),
+        reply(200, {"status": "uploaded"}),
+        reply(200, {"id": "page"}),
+    ]
+    archive_notion(session, REPORT, DATA, "2026-12-08", "token", url, drive_url)
+    assert session.request.call_args_list[0].args == ("POST", f"https://api.notion.com/v1/data_sources/{db_uuid}/query")
+    assert session.request.call_args_list[1].args == ("GET", f"https://api.notion.com/v1/databases/{db_uuid}")
+    assert session.request.call_args_list[2].args == ("POST", f"https://api.notion.com/v1/data_sources/{DATA_SOURCE_ID}/query")
+    assert session.request.call_args_list[5].kwargs["json"]["parent"]["data_source_id"] == DATA_SOURCE_ID
+
+    session.request.reset_mock()
+    session.request.side_effect = [
+        reply(404),
+        reply(200, {"data_sources": [{"id": DATA_SOURCE_ID}, {"id": db_uuid}]}),
+    ]
+    with pytest.raises(ArchiveError, match="multiple data sources"):
+        archive_notion(session, REPORT, DATA, "2026-12-08", "token", url, drive_url)
