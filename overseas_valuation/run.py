@@ -169,6 +169,7 @@ def run():
             raise DataError("지원하지 않는 해외 시세 출처입니다")
 
         forecasts = load_forecasts(day, {stock.symbol for stock in universe}, now, state, stocks=stocks, data=data)
+        state["confirmed_market_caps"] = sum(item.cap is not None for item in data.values())
         for symbol, item in data.items():
             item.forecasts = forecasts.get(symbol, {})
         fy27 = [item.forecasts[2027] for item in data.values()

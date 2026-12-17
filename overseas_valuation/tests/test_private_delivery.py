@@ -1,6 +1,10 @@
 import os
+import tempfile
 import unittest
-from unittest.mock import patch
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import requests
 
 from overseas_valuation.telegram_setup import requested_chat
 from valuation.delivery import DeliveryError, Telegram
@@ -53,6 +57,26 @@ class PrivateDeliveryTest(unittest.TestCase):
         for events in (invalid, invalid+[valid,event(9202)]):
             with self.assertRaises(DeliveryError):
                 requested_chat(events, code, now)
+
+    def test_owned_session_refreshes_before_send_document_and_sanitizes_errors(self):
+        with patch.dict(os.environ, {
+            "TELEGRAM_BOT_TOKEN": "secret-token-123", "TELEGRAM_OVERSEAS_CHAT_ID": "9201"
+        }, clear=True):
+            sender = Telegram(private=True)
+        initial_session = sender.session
+        fresh_session = MagicMock()
+        fresh_session.post.side_effect = requests.exceptions.ConnectionError("RemoteDisconnected")
+        with tempfile.TemporaryDirectory() as work, patch.object(initial_session, "close") as close_mock, patch(
+            "valuation.delivery.requests.Session", return_value=fresh_session
+        ):
+            doc = Path(work) / "sample.xlsx"
+            doc.write_bytes(b"PK")
+            with self.assertRaises(DeliveryError) as ctx:
+                sender.send_document(doc, "caption")
+        close_mock.assert_called_once()
+        self.assertIs(sender.session, fresh_session)
+        self.assertIn("ConnectionError", str(ctx.exception))
+        self.assertNotIn("secret-token-123", str(ctx.exception))
 
 
 if __name__ == "__main__":

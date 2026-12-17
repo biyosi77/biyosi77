@@ -100,6 +100,7 @@ class Ledger:
 
 class Telegram:
     def __init__(self, session=None, *, private=False):
+        self._owns_session = session is None
         self.session = session or requests.Session()
         self.token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
         if not self.token:
@@ -154,6 +155,11 @@ class Telegram:
         return f"Telegram sendDocument rejected: HTTP {status}"
 
     def send_document(self, file: Path, caption: str):
+        # Refresh an owned session before upload so an idle Keep-Alive socket
+        # opened during preflight doesn't drop after minutes of data collection.
+        if self._owns_session:
+            self.session.close()
+            self.session = requests.Session()
         # Only explicit 429 rate limits are retried. A lost POST response can
         # mean the document arrived; it remains `sending` for manual review.
         for attempt in range(3):
@@ -165,8 +171,10 @@ class Telegram:
                                             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
                         timeout=(5, 60))
                 payload = response.json()
-            except (requests.RequestException, ValueError):
-                raise DeliveryError("Telegram document response unavailable; delivery state is uncertain") from None
+            except (requests.RequestException, ValueError) as exc:
+                raise DeliveryError(
+                    f"Telegram document response unavailable ({type(exc).__name__}); delivery state is uncertain"
+                ) from None
             if payload.get("ok"):
                 result = payload["result"]
                 if self.private and not self.matches_private_chat(result.get("chat")):

@@ -359,6 +359,9 @@ def parse_yahoo_summary(payload, symbol, stock, *, checked, close=None):
                 ev_ebitda = number((ks.get("enterpriseToEbitda") or {}).get("raw"))
                 if ev_ebitda is not None and 0 < ev_ebitda <= 500:
                     ttm_metrics["ev_ebitda"] = ev_ebitda
+                shares_out = number((ks.get("sharesOutstanding") or {}).get("raw"))
+                if positive(shares_out):
+                    ttm_metrics["shares_outstanding"] = shares_out
             opm = number((fd.get("operatingMargins") or {}).get("raw"))
             if opm is not None and -5.0 <= opm <= 1.0:
                 ttm_metrics["opm"] = opm
@@ -596,6 +599,17 @@ def collect_free_consensus(stocks, data_by_symbol, *, now, max_workers=4, state=
                     ):
                         if attr in ttm_metrics:
                             setattr(item, attr, ttm_metrics[attr])
+                    if (
+                        item.cap is None
+                        and stock.whole_company
+                        and stock.comparable_share
+                        and positive(item.close)
+                        and positive(ttm_metrics.get("shares_outstanding"))
+                    ):
+                        item.cap = item.close * ttm_metrics["shares_outstanding"]
+                        item.cap_source = (
+                            f"Yahoo Finance sharesOutstanding × 현지 정규장 종가 https://finance.yahoo.com/quote/{stock.symbol}/"
+                        )
                     if positive(item.trailing_eps) and positive(item.close):
                         ttm_per_verified += 1
                     if item.ev_ebitda is not None:

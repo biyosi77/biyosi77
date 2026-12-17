@@ -119,6 +119,7 @@ class FreeConsensusParserTests(unittest.TestCase):
                             "bookValue": {"raw": 11.08},
                             "trailingEps": {"raw": 9.31},
                             "enterpriseToEbitda": {"raw": 11.6},
+                            "sharesOutstanding": {"raw": 24000000000},
                         },
                         "balanceSheetHistoryQuarterly": {
                             "balanceSheetStatements": [{"endDate": {"fmt": "2026-10-31"}}]
@@ -149,6 +150,7 @@ class FreeConsensusParserTests(unittest.TestCase):
         self.assertAlmostEqual(ttm["roe"], 1.17)
         self.assertAlmostEqual(ttm["target_price"], 232.0)
         self.assertEqual(ttm["analyst_count"], 58)
+        self.assertEqual(ttm["shares_outstanding"], 24000000000.0)
 
     def test_evaluate_adequacy_requires_both_markets(self):
         nvda = Stock("NVDA", "엔비디아", "USA", "NASDAQ", "USD", True, True, "", "", "", "")
