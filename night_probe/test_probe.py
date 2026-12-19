@@ -79,3 +79,19 @@ class Verify(unittest.TestCase):
         self.assertIsNone(night("X",s,t,ref|dict(code="Y"))["change"])
         self.assertIsNone(night("X",s,t,ref|dict(date="20270310"))["change"])
         self.assertIsNone(night("X",s,None,ref)["close"])
+
+    def test_rollover_archive(self):
+        from probe import archive_night
+        data = master(row(), row("A01706","202706"))
+        ends = {"A01703":at(3,11,15), "A01706":at(6,10,15)}
+        s = dict(start=at(3,11,18),end=at(3,12,6),business_date="20270312",
+                 previous_day="20270311",complete=True)
+        trade = dict(code="A01706",source="H0MFCNT0",price="110",business_date="20270312")
+        tape = {("A01706","20270312"):[trade|dict(at=at(3,12,6))]}
+        refs = {("A01703","20270311"):dict(code="A01703",date="20270311",price="90")}
+        result = archive_night(data,"KOSPI200",s,ends,tape,refs)
+        self.assertEqual(result["code"],"A01706")
+        self.assertEqual(result["night"]["close"],"110")
+        self.assertIsNone(result["night"]["change"])
+        tape["A01706","20270312"].append(trade)
+        self.assertIsNone(archive_night(data,"KOSPI200",s,ends,tape,refs)["night"]["close"])

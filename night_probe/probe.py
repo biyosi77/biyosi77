@@ -44,19 +44,21 @@ def contracts(blob):
 
 
 def front(book, product, opened, final_times):
-    """opened is an actual open session from a verified calendar, None on closure.
+    """opened is the KST opening instant from a verified calendar, None on closure.
     final_times may be partial but must cover every candidate considered.
     """
     if opened is None:
         return None
+    if opened.utcoffset() is None:
+        raise ValueError("missing session timezone")
     for p, month in sorted(book):
         if p != product:
             continue
         code = book[p, month]
         end = final_times[code]
-        if end.astimezone(KST).strftime("%Y%m") != month:
+        if end.utcoffset() is None or end.astimezone(KST).strftime("%Y%m") != month:
             raise ValueError("expiry mismatch")
-        if opened <= end:
+        if opened < end:
             return month, code
     raise ValueError("no listed expiry")
 
@@ -79,19 +81,33 @@ def change(code, price, reference):
 def night(code, session=None, tick=None, settlement=None):
     result = dict(close=None, last_kst=None, change=None, source="H0MFCNT0",
                   status="no archived final trade / session")
-    if not session or not tick or not session["complete"] or not session["business_date"]:
+    if (not session or not tick or not session.get("complete")
+            or not session.get("business_date") or not tick.get("at")
+            or not tick.get("price") or not session.get("start") or not session.get("end")):
         return result
-    if (tick["source"] != "H0MFCNT0" or tick["code"] != code
-            or tick["business_date"] != session["business_date"]
-            or not session["start"] <= tick["at"] <= session["end"]
-            or tick["at"].date() != session["start"].date() + timedelta(days=1)
-            and tick["at"].date() != session["start"].date()):
+    if (tick.get("source") != "H0MFCNT0" or tick.get("code") != code
+            or tick.get("business_date") != session["business_date"]
+            or any(t.utcoffset() is None for t in (tick["at"], session["start"], session["end"]))
+            or not session["start"] <= tick["at"] <= session["end"]):
         return result
     if settlement and settlement["date"] != session["previous_day"]:
         settlement = None
     result.update(close=str(positive(tick["price"])), last_kst=tick["at"].astimezone(KST).isoformat(),
                   change=change(code, tick["price"], settlement), status="verified close")
     return result
+
+
+def archive_night(book, product, session, final_times, trades, settlements):
+    """Inputs are verified session metadata and an ordered, gap-checked trade archive."""
+    if not session or not session.get("start"):
+        return None
+    month, code = front(book, product, session["start"], final_times)
+    key = (code, session.get("business_date"))
+    stream = trades.get(key, [])
+    tick = stream[-1] if stream else None
+    settlement = settlements.get((code, session["previous_day"]))
+    return dict(product=product, month=month, code=code, business_date=key[1],
+                night=night(code, session, tick, settlement))
 
 
 def daily(code, body):
