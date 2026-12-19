@@ -1,0 +1,115 @@
+name: One-time KIS read-only probe
+on:
+  push:
+    branches: [kis-readonly-probe-20261219]
+    paths: ['.github/workflows/kis-readonly-probe.yml']
+permissions: {}
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Check approved market-data coverage (no delivery)
+        env:
+          KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
+          KIS_APP_SECRET: ${{ secrets.KIS_APP_SECRET }}
+        run: |
+          python3 -u - <<'PY'
+          import io, json, os, re, time, zipfile
+          from decimal import Decimal, InvalidOperation
+          from urllib.error import HTTPError
+          from urllib.parse import urlencode
+          from urllib.request import Request, urlopen
+          
+          BASE = "https://openapi.koreainvestment.com:9443"
+          MASTER = "https://new.real.download.dws.co.kr/common/master/fo_idx_code.mst.zip"
+          DAYS = {"20261217", "20261218"}
+          key, secret = os.getenv("KIS_APP_KEY"), os.getenv("KIS_APP_SECRET")
+          if not key or not secret:
+              raise SystemExit("AUTH: existing credentials unavailable")
+          
+          def fetch(label, url, headers=None, obj=None):
+              try:
+                  data = None if obj is None else json.dumps(obj).encode()
+                  with urlopen(Request(url, data=data, headers=headers or {}), timeout=18) as response:
+                      body = json.load(response)
+                  print(label, "HTTP=200 api_ok=" + str(body.get("rt_cd", "0") == "0"), flush=True)
+                  return body if body.get("rt_cd", "0") == "0" else {}
+              except HTTPError as e:
+                  print(label, "HTTP=" + str(e.code), flush=True)
+              except Exception as e:
+                  print(label, type(e).__name__, flush=True)
+              return {}
+          
+          auth = fetch("AUTH", BASE + "/oauth2/tokenP", {"Content-Type":"application/json"}, {"grant_type":"client_credentials","appkey":key,"appsecret":secret})
+          if not auth.get("access_token"):
+              raise SystemExit("AUTH: no access token")
+          headers = {"authorization":"Bearer " + auth["access_token"], "appkey":key, "appsecret":secret, "custtype":"P"}
+          def call(label, endpoint, tr, **query):
+              time.sleep(1.2)
+              return fetch(label, BASE + "/uapi/" + endpoint + "?" + urlencode(query), {**headers,"tr_id":tr})
+          def rows(b, name):
+              v = b.get(name)
+              return v if isinstance(v,list) else [v] if isinstance(v,dict) else []
+          def num(r, key):
+              try:
+                  d=Decimal(str(r.get(key,"")).replace(",","").strip())
+                  return d if d.is_finite() else None
+              except InvalidOperation:
+                  return None
+          def dates(rs):
+              return sorted({str(r.get("stck_bsop_date","")) for r in rs} & DAYS)
+          def check(label, **kw):
+              print(label, json.dumps(kw, sort_keys=True), flush=True)
+          
+          master = []
+          try:
+              with urlopen(MASTER, timeout=15) as resp:
+                  data=resp.read(6000000)
+              with zipfile.ZipFile(io.BytesIO(data)) as z:
+                  member=next(n for n in z.namelist() if n.lower().endswith(".mst"))
+                  master=z.read(member).decode("cp949", errors="replace").splitlines()
+          except Exception as e:
+              print("MASTER", type(e).__name__, flush=True)
+          
+          for label, prefix, name in [("K200","101","코스피200"),("KQ150","106","코스닥150")]:
+              codes = set()
+              for row in master:
+                  hit=re.match(r"^1\s*([0-9A-Z]{6})\s*KR[0-9A-Z]{10}\s+(.*)",row)
+                  if not hit:
+                      continue
+                  code, desc=hit.groups()
+                  s=re.sub(r"\s+","",desc).upper()
+                  labels=(name, "KOSPI200") if label=="K200" else (name, "KOSDAQ150")
+                  if code.endswith("Y03") and ("202703" in s or any(n in s for n in labels)) and (any(n in s for n in labels) or code.startswith(prefix)):
+                      codes.add(code)
+              if not codes and label=="K200" and any("101Y03" in s for s in master):
+                  codes.add("101Y03")
+              if not codes and label=="KQ150" and any("106Y03" in s for s in master):
+                  codes.add("106Y03")
+              check(label + "_MASTER", matched=len(codes))
+              if len(codes)!=1:
+                  continue
+              code=next(iter(codes))
+              b=call(label,"domestic-futureoption/v1/quotations/inquire-daily-fuopchartprice","FHKIF03020100",FID_COND_MRKT_DIV_CODE="F",FID_INPUT_ISCD=code,FID_INPUT_DATE_1="20261217",FID_INPUT_DATE_2="20261218",FID_PERIOD_DIV_CODE="D")
+              head=rows(b,"output1")
+              h=head[0] if head else {}
+              daily=[r for r in rows(b,"output2") if str(r.get("stck_bsop_date")) in DAYS]
+              oi="hts_otst_stpl_qty"
+              check(label+"_CHECK", dates=dates(daily), daily_close_rows=sum(num(r,"futs_prpr") is not None for r in daily), daily_oi_rows=sum(num(r,oi) is not None for r in daily), summary_oi=num(h,oi) is not None, summary_delta=num(h,"otst_stpl_qty_icdc") is not None, summary_date_matches=dates([h]), summary_code_matches=h.get("futs_shrn_iscd")==code, summary_oi_matches_reference=(num(h,oi)==151507 if label=="K200" else None))
+          
+          for label, market in [("KOSPI_PROGRAM","K"),("KOSDAQ_PROGRAM","Q")]:
+              b=call(label,"domestic-stock/v1/quotations/comp-program-trade-daily","FHPPG04600001",FID_COND_MRKT_DIV_CODE="J",FID_MRKT_CLS_CODE=market,FID_INPUT_DATE_1="20261217",FID_INPUT_DATE_2="20261218")
+              rs=rows(b,"output")
+              target=[r for r in rs if str(r.get("stck_bsop_date")) in DAYS]
+              af="arbt_smtn_ntby_tr_pbmn"; nf="nabt_smtn_ntby_tr_pbmn"
+              check(label+"_CHECK", dates=dates(target), rows=len(rs), dated_arbitrage_rows=sum(num(r,af) is not None for r in target), dated_non_arbitrage_rows=sum(num(r,nf) is not None for r in target))
+          
+          b=call("OPTION","domestic-futureoption/v1/quotations/display-board-callput","FHPIF05030100",FID_COND_MRKT_DIV_CODE="O",FID_COND_SCR_DIV_CODE="20503",FID_MRKT_CLS_CODE="CO",FID_MTRT_CNT="202701",FID_MRKT_CLS_CODE1="PO",FID_COND_MRKT_CLS_CODE="")
+          c,p=rows(b,"output1"),rows(b,"output2")
+          def strikes(rs):
+              return {num(r,"acpr") for r in rs if num(r,"acpr") is not None}
+          def stats(rs):
+              return dict(rows=len(rs), strikes=len(strikes(rs)), oi_rows=sum(num(r,"hts_otst_stpl_qty") is not None for r in rs), volume_rows=sum(num(r,"acml_vol") is not None for r in rs), turnover_rows=sum(num(r,"acml_tr_pbmn") is not None for r in rs), dated_rows=sum(bool(re.fullmatch(r"[0-9]{8}",str(r.get("stck_bsop_date","")))) for r in rs))
+          check("OPTION_CHECK", call=stats(c), put=stats(p), common_strikes=len(strikes(c)&strikes(p)))
+          PY
