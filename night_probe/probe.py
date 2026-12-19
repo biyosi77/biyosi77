@@ -127,7 +127,7 @@ def daily(code, body):
                 change=change(code, rows[DAY], ref), settlement=None)
 
 
-def connect():
+def connect(*, generic=False):
     key, secret = os.environ["KIS_APP_KEY"], os.environ["KIS_APP_SECRET"]
     auth = dict(grant_type="client_credentials", appkey=key, appsecret=secret)
     req = Request(BASE + "/oauth2/tokenP", json.dumps(auth).encode(),
@@ -135,10 +135,11 @@ def connect():
     with urlopen(req, timeout=15) as response:
         token = json.load(response)["access_token"]
 
-    def quote(code, path, tr, **params):
+    def query(market, path, tr, **params):
         time.sleep(0.4)
-        params.update(FID_COND_MRKT_DIV_CODE="F", FID_INPUT_ISCD=code)
-        url = BASE + "/uapi/domestic-futureoption/v1/quotations/" + path
+        if market not in ("stock", "futureoption"):
+            raise ValueError("market")
+        url = BASE + f"/uapi/domestic-{market}/v1/quotations/" + path
         headers = dict(authorization="Bearer " + token, appkey=key, appsecret=secret,
                        tr_id=tr, custtype="P")
         with urlopen(Request(url + "?" + urlencode(params), headers=headers), timeout=15) as resp:
@@ -146,7 +147,9 @@ def connect():
         if body.get("rt_cd") != "0":
             raise RuntimeError("API declined")
         return body
-    return quote
+    def quote(code, path, tr, **params):
+        return query("futureoption", path, tr, FID_COND_MRKT_DIV_CODE="F", FID_INPUT_ISCD=code, **params)
+    return query if generic else quote
 
 
 def probe(book, product, quote):
