@@ -137,9 +137,10 @@ def connect(*, generic=False):
 
     def query(market, path, tr, **params):
         time.sleep(0.4)
-        if market not in ("stock", "futureoption"):
+        if market not in ("stock", "futureoption", "overseas-futureoption"):
             raise ValueError("market")
-        url = BASE + f"/uapi/domestic-{market}/v1/quotations/" + path
+        segment = market if market == "overseas-futureoption" else "domestic-" + market
+        url = BASE + f"/uapi/{segment}/v1/quotations/" + path
         headers = dict(authorization="Bearer " + token, appkey=key, appsecret=secret,
                        tr_id=tr, custtype="P")
         with urlopen(Request(url + "?" + urlencode(params), headers=headers), timeout=15) as resp:

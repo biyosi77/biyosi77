@@ -1,0 +1,22 @@
+name: KIS global morning coverage
+on:
+  push:
+    branches: [test/kis-global-20261223]
+    paths: [.github/workflows/global-20261223.yml]
+permissions:
+  contents: read
+jobs:
+  probe:
+    if: github.run_attempt == 1 && github.event.created && github.ref == 'refs/heads/test/kis-global-20261223'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -B -m unittest discover -s night_probe
+      - name: One read-only sample
+        env:
+          KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
+          KIS_APP_SECRET: ${{ secrets.KIS_APP_SECRET }}
+        run: python3 -B night_probe/global_check.py --live
