@@ -16,6 +16,8 @@ KIS = "https://openapi.koreainvestment.com:9443"
 KRX = "https://data-dbg.krx.co.kr/svc/apis/sto"
 DATA_GO_KR = "https://apis.data.go.kr/1160100/service/GetStockSecuritiesInfoService/getStockPriceInfo"
 KIS_CLOSE_RETRY_UNTIL = clock_time(20, 45)
+REQUEST_TIMEOUT = (10, 20)
+KIS_TOKEN_BACKOFFS = (2, 5, 15, 30)
 
 
 class DataError(RuntimeError):
@@ -162,40 +164,47 @@ class MarketData:
         service = ("KIS token" if url.endswith("/oauth2/tokenP") else
                    "KIS market" if url.startswith(KIS) else
                    "data.go.kr market" if url.startswith("https://apis.data.go.kr") else "KRX market")
-        for attempt in range(3):
+        backoffs = KIS_TOKEN_BACKOFFS if service == "KIS token" else (1, 2)
+        max_attempts = len(backoffs) + 1
+        waited_for_token_cooldown = False
+        attempt = 0
+        while attempt < max_attempts:
             try:
                 response = self.session.request(method, url, headers=headers, params=params,
-                                                json=json, timeout=(5, 15))
+                                                json=json, timeout=REQUEST_TIMEOUT)
                 if response.status_code == 429:
                     raise DataError(f"{service} rate limited; defer to next scheduled attempt")
-                if response.status_code in (500, 502, 503, 504) and attempt < 2:
-                    self.sleep(2 ** attempt)
+                if response.status_code in (500, 502, 503, 504) and attempt < max_attempts - 1:
+                    self.sleep(backoffs[attempt])
+                    attempt += 1
                     continue
                 response.raise_for_status()
                 return response.json()
             except (requests.RequestException, ValueError) as exc:
                 status = getattr(getattr(exc, "response", None), "status_code", None)
-                if attempt == 2 or (status is not None and status not in (429, 500, 502, 503, 504)):
+                response = getattr(exc, "response", None)
+                code = ""
+                if response is not None and "json" in response.headers.get("Content-Type", ""):
+                    try:
+                        body = response.json()
+                        code = str(body.get("error_code") or body.get("msg_cd") or "")
+                    except (ValueError, AttributeError):
+                        pass
+                if service == "KIS token" and code == "EGW00133" and not waited_for_token_cooldown:
+                    # KIS limits token issuance to once per minute. A fresh
+                    # Actions runner cannot reuse the preceding run's token.
+                    waited_for_token_cooldown = True
+                    self.sleep(65)
+                    continue
+                if attempt == max_attempts - 1 or (status is not None and status not in (429, 500, 502, 503, 504)):
                     # Service and HTTP code identify a configuration failure without
                     # exposing the request URL, authorization header, or response body.
                     detail = f"HTTP {status}" if status else type(exc).__name__
-                    response = getattr(exc, "response", None)
-                    code = ""
-                    if response is not None and "json" in response.headers.get("Content-Type", ""):
-                        try:
-                            body = response.json()
-                            code = str(body.get("error_code") or body.get("msg_cd") or "")
-                            if re.fullmatch(r"[A-Za-z0-9_]{1,24}", code):
-                                detail += f", code {code}"
-                        except (ValueError, AttributeError):
-                            pass
-                    if service == "KIS token" and code == "EGW00133" and attempt == 0:
-                        # KIS limits token issuance to once per minute. A fresh
-                        # Actions runner cannot reuse the preceding run's token.
-                        self.sleep(65)
-                        continue
+                    if code and re.fullmatch(r"[A-Za-z0-9_]{1,24}", code):
+                        detail += f", code {code}"
                     raise DataError(f"{service} request failed ({detail})") from None
-                self.sleep(2 ** attempt)
+                self.sleep(backoffs[attempt])
+                attempt += 1
         raise DataError("market API retries exhausted")
 
     def _access_token(self):

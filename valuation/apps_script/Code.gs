@@ -64,7 +64,7 @@ function isDomesticWindow_(weekday, clock) {
 }
 
 function isOverseasWindow_(weekday, clock) {
-  if (weekday >= 1 && weekday <= 5) return clock >= '2000' && clock < '2030';
+  if (weekday >= 1 && weekday <= 5) return clock >= '2005' && clock < '2035';
   if (weekday === 6) return clock >= '0800' && clock < '0830';
   return false;
 }

@@ -161,7 +161,9 @@ test('clearValuationDispatchLock resets the daily dispatch lock', () => {
 test('overseas dispatch checks overseas ledger, suppresses active runs, and dispatches apps_script', () => {
   for (const timestamp of [
     '2026-12-11 5 1959',
-    '2026-12-11 5 2030',
+    '2026-12-11 5 2000',
+    '2026-12-11 5 2004',
+    '2026-12-11 5 2035',
     '2026-12-12 6 0759',
     '2026-12-12 6 0830',
     '2026-12-12 6 2005',
@@ -171,6 +173,9 @@ test('overseas dispatch checks overseas ledger, suppresses active runs, and disp
     assert.equal(out.runOverseas(), 'outside_window');
     assert.equal(out.calls.length, 0);
   }
+  const lateEnv = environment({ timestamp: '2026-12-11 5 2034', dispatch: 204 });
+  assert.equal(lateEnv.runOverseas(), 'requested');
+
   const satEnv = environment({ timestamp: '2026-12-12 6 0805', dispatch: 204 });
   assert.equal(satEnv.runOverseas(), 'requested');
   assert.deepEqual(JSON.parse(satEnv.calls[2].options.payload), {
@@ -180,14 +185,14 @@ test('overseas dispatch checks overseas ledger, suppresses active runs, and disp
       test_send: 'false', resend: 'false', dispatch_source: 'apps_script',
     },
   });
-  const sent = environment({ overseasLedger: 200 });
+  const sent = environment({ timestamp: '2026-12-11 5 2005', overseasLedger: 200 });
   assert.equal(sent.runOverseas(), 'ledger_record_exists');
   assert.match(sent.calls[0].url, /overseas_20261211\.json\?ref=valuation-delivery-ledger$/);
 
-  const running = environment({ overseasRuns: [{ status: 'in_progress' }] });
+  const running = environment({ timestamp: '2026-12-11 5 2005', overseasRuns: [{ status: 'in_progress' }] });
   assert.equal(running.runOverseas(), 'workflow_running');
 
-  const env = environment({ dispatch: 204 });
+  const env = environment({ timestamp: '2026-12-11 5 2005', dispatch: 204 });
   assert.equal(env.runOverseas(), 'requested');
   assert.equal(env.runOverseas(), 'already_requested');
   assert.match(env.calls[2].url, /\/actions\/workflows\/overseas-valuation\.yml\/dispatches$/);
@@ -201,11 +206,11 @@ test('overseas dispatch checks overseas ledger, suppresses active runs, and disp
 });
 
 test('overseas lock rollback, non-retryable retention, and trigger installation work independently', () => {
-  const retryEnv = environment({ dispatch: [503, 204] });
+  const retryEnv = environment({ timestamp: '2026-12-11 5 2005', dispatch: [503, 204] });
   assert.throws(retryEnv.runOverseas, /dispatch failed: HTTP 503/);
   assert.equal(retryEnv.runOverseas(), 'requested');
 
-  const failEnv = environment({ dispatch: 422 });
+  const failEnv = environment({ timestamp: '2026-12-11 5 2005', dispatch: 422 });
   assert.throws(failEnv.runOverseas, /dispatch failed: HTTP 422/);
   assert.equal(failEnv.runOverseas(), 'already_requested');
   failEnv.clearOverseasLock();

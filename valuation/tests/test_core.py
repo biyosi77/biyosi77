@@ -87,6 +87,112 @@ def test_kis_token_rate_limit_waits_once_then_retries():
     assert waits == [65]
 
 
+def test_kis_token_connect_timeout_retries_with_backoff_and_succeeds():
+    class Session:
+        calls = 0
+
+        def request(self, *args, **kwargs):
+            self.calls += 1
+            assert kwargs["timeout"] == (10, 20)
+            if self.calls <= 4:
+                raise requests.ConnectTimeout("timed out")
+            response = requests.Response()
+            response.status_code = 200
+            response.headers["Content-Type"] = "application/json"
+            response._content = b'{"access_token":"ok"}'
+            return response
+
+    client = MarketData.__new__(MarketData)
+    client.session = Session()
+    waits = []
+    client.sleep = waits.append
+    assert client._request("POST", KIS + "/oauth2/tokenP") == {"access_token": "ok"}
+    assert client.session.calls == 5
+    assert waits == [2, 5, 15, 30]
+
+
+def test_kis_token_connect_timeout_exhausted_raises_data_error():
+    class Session:
+        calls = 0
+
+        def request(self, *args, **kwargs):
+            self.calls += 1
+            raise requests.ConnectTimeout("timed out")
+
+    client = MarketData.__new__(MarketData)
+    client.session = Session()
+    waits = []
+    client.sleep = waits.append
+    with pytest.raises(DataError, match=r"KIS token request failed \(ConnectTimeout\)"):
+        client._request("POST", KIS + "/oauth2/tokenP")
+    assert client.session.calls == 5
+    assert waits == [2, 5, 15, 30]
+
+
+def test_kis_token_cooldown_still_waits_once_after_connect_timeout():
+    class Session:
+        calls = 0
+
+        def request(self, *args, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                raise requests.ConnectTimeout("timed out")
+            response = requests.Response()
+            response.headers["Content-Type"] = "application/json"
+            if self.calls == 2:
+                response.status_code = 403
+                response._content = b'{"error_code":"EGW00133"}'
+            else:
+                response.status_code = 200
+                response._content = b'{"access_token":"ok"}'
+            return response
+
+    client = MarketData.__new__(MarketData)
+    client.session = Session()
+    waits = []
+    client.sleep = waits.append
+    assert client._request("POST", KIS + "/oauth2/tokenP") == {"access_token": "ok"}
+    assert client.session.calls == 3
+    assert waits == [2, 65]
+
+    class RepeatedCooldownSession:
+        calls = 0
+
+        def request(self, *args, **kwargs):
+            self.calls += 1
+            response = requests.Response()
+            response.status_code = 403
+            response.headers["Content-Type"] = "application/json"
+            response._content = b'{"error_code":"EGW00133"}'
+            return response
+
+    client.session = RepeatedCooldownSession()
+    waits = []
+    client.sleep = waits.append
+    with pytest.raises(DataError, match=r"KIS token request failed \(HTTP 403, code EGW00133\)"):
+        client._request("POST", KIS + "/oauth2/tokenP")
+    assert client.session.calls == 2
+    assert waits == [65]
+
+
+def test_kis_market_connect_timeout_keeps_three_attempts():
+    class Session:
+        calls = 0
+
+        def request(self, *args, **kwargs):
+            self.calls += 1
+            raise requests.ConnectTimeout("timed out")
+
+    client = MarketData.__new__(MarketData)
+    client.session = Session()
+    waits = []
+    client.sleep = waits.append
+    with pytest.raises(DataError, match=r"KIS market request failed \(ConnectTimeout\)"):
+        client._request("GET", KIS + "/uapi/domestic-stock/v1/quotations/chk-holiday")
+    assert client.session.calls == 3
+    assert waits == [1, 2]
+
+
 def test_secret_copy_format_is_trimmed(monkeypatch):
     monkeypatch.setenv("KIS_APP_SECRET", '  "abc123"  ')
     assert credential("KIS_APP_SECRET") == "abc123"
